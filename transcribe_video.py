@@ -9,17 +9,8 @@ import threading
 import time
 from pathlib import Path
 
-# SenseVoice 官方仓库的本地 checkout（项目根目录下），提供 model.py
-sys.path.insert(0, str(Path(__file__).resolve().parent / "SenseVoice-official"))
-
-# ---------------------------------------------------------------------------
-# 重型依赖一律惰性导入（import 放在真正使用它们的函数内）：
-#   - torch：单独 import 约 10s（Windows + CUDA 运行时）
-#   - funasr / SenseVoice-official/model.py：更慢
-#   - soundfile / numpy：轻一些，但仍非零
-# 这样 CLI 的 --help、参数校验、以及 WebUI 的启动都不再被这些 import 拖慢；
-# 真正开始转录时才会付出一次性的加载成本（此时本来就要加载模型权重）。
-# ---------------------------------------------------------------------------
+MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
+LANGUAGES = ("auto", "zh", "en", "ja", "ko", "ar", "de", "el", "es", "fr", "it", "nl", "pl", "pt", "vi")
 
 
 class TranscriptionCancelled(Exception):
@@ -87,10 +78,10 @@ def extract_audio_from_video(video_path, output_audio_path, stop_event=None):
             proc.wait(timeout=5)
 
 
-SENSEVOICE_SR = 16000   # SenseVoiceSmall 模型要求的音频采样率
+SAMPLE_RATE = 16000   # Nano 模型要求的音频采样率
 
 
-def decode_audio_with_ffmpeg(audio_path, sr=SENSEVOICE_SR):
+def decode_audio_with_ffmpeg(audio_path, sr=SAMPLE_RATE):
     """用 ffmpeg 将任意音频/视频解码为 sr 采样率、单声道的 float32 PCM 波形。
 
     libsndfile（soundfile 底层）不支持 AAC/M4A 等 yt-dlp 常见下载格式
@@ -158,8 +149,8 @@ def _merge_overlapped(prev_text, next_text, max_overlap_chars):
     return prev_text + next_text
 
 
-def transcribe_audio(audio_path, model, kwargs, language="zh", use_itn=True,
-                     ban_emo_unk=False, chunk_sec=120, overlap_sec=1,
+def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
+                     chunk_sec=120, overlap_sec=1,
                      progress_cb=None, stop_event=None):
     """转录音频文件为文本。
 
@@ -171,7 +162,6 @@ def transcribe_audio(audio_path, model, kwargs, language="zh", use_itn=True,
     """
     import soundfile as sf
     import torch
-    from funasr.utils.postprocess_utils import rich_transcription_postprocess
 
     # libsndfile 不支持 m4a/aac 等格式（报 Format not recognised），且模型要求 16kHz：
     # soundfile 读不出、或采样率非 16kHz 的音频统一回落到 ffmpeg 解码 + 重采样
@@ -182,18 +172,21 @@ def transcribe_audio(audio_path, model, kwargs, language="zh", use_itn=True,
             data = data.mean(axis=1)
     except RuntimeError:            # soundfile 的 LibsndfileError 等均继承 RuntimeError
         data = sr = None
-    if data is None or sr != SENSEVOICE_SR:
+    if data is None or sr != SAMPLE_RATE:
         data, sr = decode_audio_with_ffmpeg(audio_path)
-    waveform = torch.from_numpy(data)
-
+    if not 0 <= overlap_sec < chunk_sec:
+        raise ValueError("重叠时长必须非负且小于分块时长")
     chunk_len = chunk_sec * sr
     stride = chunk_len - overlap_sec * sr
 
     segments = []
-    for start in range(0, waveform.shape[0], stride):
-        end = min(start + chunk_len, waveform.shape[0])
-        segments.append(waveform[start:end])
-        if end == waveform.shape[0]:
+    for start in range(0, len(data), stride):
+        end = min(start + chunk_len, len(data))
+        # 不为不足一秒的新音频单独重转重叠区，保留全部尾音。
+        if len(data) - end < sr:
+            end = len(data)
+        segments.append(data[start:end])
+        if end == len(data):
             break
 
     max_overlap_chars = 0 if overlap_sec <= 0 else min(400, overlap_sec * 20 + 10)
@@ -205,25 +198,18 @@ def transcribe_audio(audio_path, model, kwargs, language="zh", use_itn=True,
         print(f"[{name}] 处理第 {i+1}/{len(segments)} 段...")
         if progress_cb:
             progress_cb(i + 1, len(segments), name)
-        with torch.no_grad():
-            res = model.inference(
-                data_in=seg.unsqueeze(0),
-                data_lengths=torch.tensor([seg.shape[0]]),
-                language=language,
-                use_itn=use_itn,
-                ban_emo_unk=ban_emo_unk,
-                **kwargs,
-            )
-        merged = _merge_overlapped(merged, rich_transcription_postprocess(res[0][0]["text"]),
-                                   max_overlap_chars)
-
-    # 过滤 SenseVoice 输出的情绪/事件 emoji（funasr 会把 <|ANGRY|>、<|BGM|> 等标记转成😡🎼👏等），
-    # 按 Unicode 表情符号区段整体过滤，比逐个枚举更稳
-    clean = re.sub(r'[\U0001F000-\U0001FFFF\uFE0F]', '', merged)
-    return clean
+        with torch.inference_mode():
+            inputs = processor.apply_transcription_request(
+                seg, language=None if language == "auto" else language,
+                transcript_mode="clean" if clean else "verbatim",
+            ).to(model.device, dtype=model.dtype)
+            outputs = model.generate(**inputs)
+            text = processor.decode(outputs, skip_special_tokens=True,
+                                    audio_chunk_index=inputs["audio_chunk_index"])[0]
+        merged = _merge_overlapped(merged, text, max_overlap_chars)
+    return merged
 
 
-MODEL_DIR = r"C:\Users\jed\.cache\modelscope\hub\models\iic\SenseVoiceSmall"
 VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v'}
 AUDIO_EXTENSIONS = {'.wav', '.mp3', '.flac', '.ogg', '.aac', '.m4a', '.wma'}
 DOWNLOAD_DIR = Path(__file__).resolve().parent / 'videos'
@@ -385,14 +371,28 @@ def resolve_device(device="auto"):
     return device
 
 
-def load_model(model_dir=MODEL_DIR, device="auto"):
-    # 惰性导入 SenseVoice 模型定义（会连带 import torch/funasr）
-    from model import SenseVoiceSmall  # type: ignore
-
+def load_model(model_dir=MODEL_ID, device="auto"):
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
     device = resolve_device(device)
-    m, kwargs = SenseVoiceSmall.from_pretrained(model=model_dir, device=device)
-    m.eval()
-    return m, kwargs
+    # 加载完整的本地快照，避免每次启动都联网探测可选配置。
+    if model_dir == MODEL_ID:
+        from huggingface_hub import snapshot_download
+        from huggingface_hub.errors import LocalEntryNotFoundError
+        files = ["model.safetensors", "config.json", "generation_config.json",
+                 "processor_config.json", "chat_template.jinja", "tokenizer.json",
+                 "tokenizer_config.json", "special_tokens_map.json",
+                 "alignment_tokenizer/tokenizer.json", "alignment_tokenizer/tokenizer_config.json"]
+        try:
+            cached = Path(snapshot_download(MODEL_ID, local_files_only=True))
+        except LocalEntryNotFoundError:
+            cached = None
+        if cached and all((cached / name).is_file() for name in files):
+            model_dir = cached
+        else:
+            model_dir = snapshot_download(MODEL_ID, allow_patterns=files)
+    processor = AutoProcessor.from_pretrained(model_dir)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(model_dir)
+    return model.to(device).eval(), processor
 
 
 def main():
@@ -411,9 +411,8 @@ def main():
                         help='下载时从指定浏览器读取 cookies（chrome/firefox/edge 等，用于需登录的站点）')
     parser.add_argument('-o', '--output', help='输出文本文件路径（可选）')
     parser.add_argument('--device', default='auto', help='推理设备：auto / cuda:0 / cpu')
-    parser.add_argument('--language', default='zh', help='语言：auto / zh / en / yue / ja / ko')
-    parser.add_argument('--no-itn', action='store_true', help='不启用智能标点与文字正则化')
-    parser.add_argument('--ban-emo-unk', action='store_true', help='过滤 emo_unk 标记')
+    parser.add_argument('--language', default='zh', choices=LANGUAGES, help='识别语言，默认普通话')
+    parser.add_argument('--verbatim', '--no-itn', action='store_true', help='保留口头语和重复')
     parser.add_argument('--chunk', type=int, default=120, help='分块时长（秒）')
     parser.add_argument('--overlap', type=int, default=1, help='分块重叠（秒）')
 
@@ -447,7 +446,7 @@ def main():
 
     # 注意：resolve_device 会触发 torch 的 import（约 10s），所以先给出提示再调用
     print("正在加载模型（首次需要导入 torch 并读取权重，请稍候）...")
-    m, kwargs = load_model(device=args.device)
+    m, processor = load_model(device=args.device)
     print(f"模型已就绪（{resolve_device(args.device)}）")
 
     temp_audio_path = None
@@ -469,10 +468,9 @@ def main():
     try:
         print(f"正在转录音频: {audio_path}")
         text = transcribe_audio(
-            audio_path, m, kwargs,
+            audio_path, m, processor,
             language=args.language,
-            use_itn=not args.no_itn,
-            ban_emo_unk=args.ban_emo_unk,
+            clean=not args.verbatim,
             chunk_sec=args.chunk,
             overlap_sec=args.overlap,
         )

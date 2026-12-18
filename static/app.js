@@ -119,8 +119,8 @@ function chipEl(label, type) {
   return h('span', { class: `chip ${type}` }, h('i'), label);
 }
 function startHintText(i) {
-  if (!i.backend_ok) return '后端依赖缺失，请先安装 torch / funasr';
-  if (!i.model_loaded && i.model_dir_exists) return i.model_loading ? '正在后台加载模型，稍等片刻即可提交任务' : '首次转录需先加载模型，约需十几秒';
+  if (!i.backend_ok) return '后端依赖缺失，请先安装 torch / transformers';
+  if (!i.model_loaded) return i.model_loading ? '正在后台加载模型，稍等片刻即可提交任务' : '首次加载需联网下载约 933 MB 模型';
   if (!i.ffmpeg) return '未检测到 FFmpeg，视频文件将无法提取音频';
   return '';
 }
@@ -142,7 +142,7 @@ function renderInfo() {
   } else if (i.model_loading) {
     chips.push(chipEl('模型加载中…', 'warn'));
   } else {
-    chips.push(chipEl(i.model_dir_exists ? '模型未加载' : '模型权重缺失', i.model_dir_exists ? 'warn' : 'err'));
+    chips.push(chipEl('模型未加载', 'warn'));
   }
   chips.push(chipEl('FFmpeg', i.ffmpeg ? 'ok' : 'err'));
   chips.push(chipEl('yt-dlp', i.yt_dlp ? 'ok' : 'err'));
@@ -207,7 +207,7 @@ function collectOpts(fd) {
   fd.append('cookies', $('#cookiesFrom').value);
   fd.append('language', $('#lang').value);
   fd.append('device', $('#device').value);
-  fd.append('use_itn', $('#useItn').checked);
+  fd.append('clean', $('#cleanMode').checked);
   fd.append('chunk', Math.max(30, Math.min(600, +$('#chunk').value || 120)));
   fd.append('overlap', Math.max(0, Math.min(30, +$('#overlap').value || 1)));
   return fd;

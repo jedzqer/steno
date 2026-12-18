@@ -4,7 +4,7 @@
 （不需要 pytest，只用项目自身的 fastapi/httpx 依赖；会写入并清理 videos/ 下的临时文件）
 """
 import contextlib
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 import webui  # 与本脚本同目录，运行时自动在 sys.path 上
@@ -20,8 +20,8 @@ def _cleanup():
 _cleanup()
 
 # ---------- 1) 降级链的降级顺序 ----------
-def prev(device="cuda:0", itn=True, chunk=120, retried=False):
-    return webui._Attempt(device=device, use_itn=itn, chunk=chunk, overlap=1,
+def prev(device="cuda:0", clean=True, chunk=120, retried=False):
+    return webui._Attempt(device=device, clean=clean, chunk=chunk, overlap=1,
                           why="", retried=retried)
 
 oom = RuntimeError("CUDA out of memory")
@@ -33,7 +33,7 @@ for i in range(8):
     nxt = webui._next_attempt(a, generic, empty=(i == 1))
     if nxt is None:
         break
-    chain.append((nxt["device"], nxt["use_itn"], nxt["chunk"], nxt["why"]))
+    chain.append((nxt["device"], nxt["clean"], nxt["chunk"], nxt["why"]))
     a = nxt
 print("降级链(普通异常):")
 for c in chain:
@@ -41,18 +41,18 @@ for c in chain:
 # 链条是“失败后依次给出的下一次尝试”
 assert chain[0][:3] == ("cuda:0", True, 120)          # 同参数重试
 assert chain[0][3] == "同一参数重试一次"
-assert chain[1][:3] == ("cuda:0", False, 120)          # 关 ITN
-assert chain[1][3] == "关闭 ITN 后重试"
+assert chain[1][:3] == ("cuda:0", False, 120)          # 切换到原话模式
+assert chain[1][3] == "切换到原话模式 后重试"
 assert chain[2][:3] == ("cuda:0", False, 60)           # 分块减半
 assert chain[2][3] == "分块减半后重试"
 assert chain[3][:3] == ("cuda:0", False, 30)           # 再减半
 assert chain[4][0] == "cpu"                            # 最后回落 CPU
 assert chain[4][3] == "回落 CPU 重试"
 
-# 空结果（无异常）时不浪费一次同参数重试，直接关 ITN
+# 空结果（无异常）时不浪费一次同参数重试，直接切换到原话模式
 e = webui._next_attempt(prev(), None, empty=True)
-assert e is not None and e["use_itn"] is False and e["chunk"] == 120, e
-print("空结果降级:", e["use_itn"], e["chunk"], e["why"])
+assert e is not None and e["clean"] is False and e["chunk"] == 120, e
+print("空结果降级:", e["clean"], e["chunk"], e["why"])
 
 # OOM 直接回落 CPU
 n = webui._next_attempt(prev(), oom, empty=False)
@@ -83,7 +83,7 @@ class FakeTV:
     def resolve_device(self, d): return "cpu" if d == "cpu" else "cuda:0"
     def load_model(self, device=None): return ("model", {})
     def transcribe_audio(self, path, model, kwargs, **kw):
-        calls.append((kw.get("use_itn"), kw["chunk_sec"], kw.get("stop_event") is not None))
+        calls.append((kw.get("clean"), kw["chunk_sec"], kw.get("stop_event") is not None))
         if len(calls) == 1:
             raise oom
         if len(calls) == 2:
@@ -91,20 +91,20 @@ class FakeTV:
         return "你好，这是转录结果"
 webui.TV = FakeTV()
 webui._MODELS.clear()
-job = webui.Job("local", "x", {"device": "auto", "use_itn": True, "chunk": 120, "overlap": 1,
+job = webui.Job("local", "x", {"device": "auto", "clean": True, "chunk": 120, "overlap": 1,
                                "language": "zh"})
 text = webui._transcribe_with_fallbacks(job, "fake.wav")
 print("降级链实际调用:", calls, "->", repr(text))
 assert text == "你好，这是转录结果"
 assert calls[0] == (True, 120, True)    # 首次：原参数
 assert calls[1] == (True, 120, True)    # OOM → 回落 CPU（同参数）
-assert calls[2] == (False, 120, True)   # 空结果 → 关 ITN
+assert calls[2] == (False, 120, True)   # 空结果 → 切换到原话模式
 
 # ---------- 3) 重试接口：复用媒体 ----------
 
 media = webui.DOWNLOAD_DIR / "_smoke_media.m4a"
 media.write_bytes(b"x" * 100)
-j = webui.Job("url", "https://example.com/v", {"device": "auto", "use_itn": True,
+j = webui.Job("url", "https://example.com/v", {"device": "auto", "clean": True,
                                                "chunk": 120, "overlap": 1, "language": "zh"})
 j.status = "error"
 j.media_path = str(media)
@@ -119,7 +119,7 @@ assert webui.JOBS[new_id].source == str(media)
 
 # 媒体已删除、且不是 url 任务 -> 400
 media.unlink()
-j2 = webui.Job("local", str(media), {"device": "auto", "use_itn": True,
+j2 = webui.Job("local", str(media), {"device": "auto", "clean": True,
                                      "chunk": 120, "overlap": 1, "language": "zh"})
 j2.status = "error"
 j2.media_path = str(media)
@@ -154,6 +154,33 @@ webui._prune_jobs()
 print("JOBS after prune:", len(webui.JOBS))
 assert len(webui.JOBS) <= webui.MAX_JOBS
 
-# ---------- 6) 清理本脚本产生的临时文件 ----------
+# ---------- 6) Nano 的语言、模式及长音频分段还原 ----------
+import numpy as np
+import transcribe_video as tv
+
+for lang, clean, expected_lang, mode in [
+    ("zh", True, "zh", "clean"),
+    ("auto", False, None, "verbatim"),
+]:
+    processor, model = Mock(), Mock()
+    chunks = [0, 0]
+    processor.apply_transcription_request.return_value.to.return_value = {
+        "audio_chunk_index": chunks
+    }
+    processor.decode.return_value = ["合并后的文本"]
+    # 重采样后略超过 120 秒，不应单独转录几乎全是重叠内容的尾段。
+    audio = np.zeros(120 * 16000 + 30, dtype=np.float32)
+    with patch("soundfile.read", return_value=(audio, 16000)):
+        assert tv.transcribe_audio("sample.wav", model, processor, lang, clean) == "合并后的文本"
+    processor.apply_transcription_request.assert_called_once()
+    assert len(processor.apply_transcription_request.call_args.args[0]) == len(audio)
+    assert processor.apply_transcription_request.call_args.kwargs == {
+        "language": expected_lang, "transcript_mode": mode
+    }
+    processor.decode.assert_called_once_with(
+        model.generate.return_value, skip_special_tokens=True, audio_chunk_index=chunks
+    )
+
+# ---------- 7) 清理本脚本产生的临时文件 ----------
 _cleanup()
 print("\nALL PASSED (OK)")

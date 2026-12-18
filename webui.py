@@ -37,7 +37,7 @@ STATIC_DIR = BASE_DIR / "static"
 DOWNLOAD_DIR = BASE_DIR / "videos"
 
 # ---------------------------------------------------------------------------
-# 引入核心脚本。torch/funasr 缺失时界面仍可启动，仅转录功能给出明确报错。
+# 引入核心脚本。torch/transformers 缺失时界面仍可启动，仅转录功能给出明确报错。
 # ---------------------------------------------------------------------------
 TV = None
 TV_ERROR = None
@@ -62,7 +62,7 @@ class _Cancelled(Exception):
 class _Attempt(TypedDict):
     """一次转录尝试的参数（降级链的节点）。"""
     device: str
-    use_itn: bool
+    clean: bool
     chunk: int
     overlap: int
     why: str
@@ -143,7 +143,7 @@ class Job:
 
 JOBS: dict[str, Job] = {}
 JOB_QUEUE: "queue.Queue[str]" = queue.Queue()
-_MODELS: dict[str, tuple] = {}      # 解析后的设备名 -> (model, kwargs)
+_MODELS: dict[str, tuple] = {}      # 解析后的设备名 -> (model, processor)
 _MODEL_LOCK = threading.Lock()
 
 
@@ -167,14 +167,14 @@ _MODEL_LOADING = False      # 后台预加载进行中（供 /api/info 展示）
 
 
 def _preload_model_async(device: str = "auto"):
-    """后台线程预加载模型：把 torch 导入 + SenseVoice 权重加载的一次性成本
+    """后台线程预加载模型：把 torch 导入 + Nano 权重加载的一次性成本
     挪到启动之后的后台，不阻塞 WebUI 打开；第一个任务进来时通常已就绪。"""
     global _MODEL_LOADING
     if TV is None:
         return
     _MODEL_LOADING = True
     try:
-        print("[preload] 正在后台加载模型（torch 导入 + SenseVoice 权重）...")
+        print("[preload] 正在后台加载模型（torch 导入 + Nano 权重）...")
         _ensure_model(device)
         print("[preload] 模型预加载完成")
     except Exception as e:
@@ -289,28 +289,28 @@ def _free_cuda_cache():
 def _next_attempt(prev: _Attempt, exc: BaseException | None, empty: bool) -> _Attempt | None:
     """根据上一次失败的原因，给出下一次尝试的参数（降级链）。
 
-    降级顺序：OOM → 回落 CPU；其它异常 → 同参数重试一次；仍失败 → 关闭 ITN；
+    降级顺序：OOM → 回落 CPU；其它异常 → 同参数重试一次；仍失败 → 切换到原话模式；
     再失败 → 分块减半；再失败 → CPU + 小分块。空结果（无异常）时直接从
-    “关闭 ITN”开始（重试相同参数没意义）。
+    “切换到原话模式”开始（重试相同参数没意义）。
     """
     retried = prev.get("retried", False)
     oom = exc is not None and _is_oom(exc)
     if oom and prev["device"] != "cpu":
-        return _Attempt(device="cpu", use_itn=prev["use_itn"], chunk=prev["chunk"],
+        return _Attempt(device="cpu", clean=prev["clean"], chunk=prev["chunk"],
                         overlap=prev["overlap"], retried=retried,
                         why="显存不足，回落 CPU 重试")
     if not empty and not retried:
-        return _Attempt(device=prev["device"], use_itn=prev["use_itn"], chunk=prev["chunk"],
+        return _Attempt(device=prev["device"], clean=prev["clean"], chunk=prev["chunk"],
                         overlap=prev["overlap"], retried=True, why="同一参数重试一次")
-    if prev["use_itn"]:
-        return _Attempt(device=prev["device"], use_itn=False, chunk=prev["chunk"],
-                        overlap=prev["overlap"], retried=retried, why="关闭 ITN 后重试")
+    if prev["clean"]:
+        return _Attempt(device=prev["device"], clean=False, chunk=prev["chunk"],
+                        overlap=prev["overlap"], retried=retried, why="切换到原话模式 后重试")
     if prev["chunk"] > 30:
-        return _Attempt(device=prev["device"], use_itn=prev["use_itn"],
+        return _Attempt(device=prev["device"], clean=prev["clean"],
                         chunk=max(30, prev["chunk"] // 2), overlap=prev["overlap"],
                         retried=retried, why="分块减半后重试")
     if prev["device"] != "cpu":
-        return _Attempt(device="cpu", use_itn=prev["use_itn"], chunk=prev["chunk"],
+        return _Attempt(device="cpu", clean=prev["clean"], chunk=prev["chunk"],
                         overlap=prev["overlap"], retried=retried, why="回落 CPU 重试")
     return None
 
@@ -334,7 +334,7 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
     o = job.options
     attempt: _Attempt | None = _Attempt(
         device=str(o.get("device", "auto")),
-        use_itn=bool(o.get("use_itn", True)),
+        clean=bool(o.get("clean", True)),
         chunk=_as_int(o.get("chunk", 120), 120),
         overlap=_as_int(o.get("overlap", 1), 1),
         why="首次尝试",
@@ -352,7 +352,7 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
         empty = False
         try:
             resolved = tv.resolve_device(attempt["device"])
-            model, kwargs = _ensure_model(resolved)
+            model, processor = _ensure_model(resolved)
             _check_cancel(job)
 
             def on_progress(i, total, name, _job=job, _why=attempt["why"], _n=n):
@@ -362,10 +362,9 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
                                 + (f"（{_why}）" if _n > 1 else ""))
 
             text = tv.transcribe_audio(
-                audio_path, model, kwargs,
+                audio_path, model, processor,
                 language=str(o.get("language", "zh")),
-                use_itn=attempt["use_itn"],
-                ban_emo_unk=False,
+                clean=attempt["clean"],
                 chunk_sec=attempt["chunk"],
                 overlap_sec=attempt["overlap"],
                 progress_cb=on_progress,
@@ -559,7 +558,6 @@ def info():
         "model_loaded": bool(_MODELS),
         "model_loading": _MODEL_LOADING,
         "model_devices": sorted(_MODELS),
-        "model_dir_exists": TV is not None and Path(TV.MODEL_DIR).exists(),
         "ffmpeg": shutil.which("ffmpeg") is not None,
         "yt_dlp": yt_dlp_ok,
         "download_dir": str(DOWNLOAD_DIR),
@@ -571,7 +569,7 @@ DEFAULT_OPTIONS = {
     "cookies": "",
     "language": "zh",
     "device": "auto",
-    "use_itn": True,
+    "clean": True,
     "chunk": 120,
     "overlap": 1,
 }
@@ -606,7 +604,7 @@ async def create_job(
     cookies: str = Form(""),
     language: str = Form("zh"),
     device: str = Form("auto"),
-    use_itn: bool = Form(True),
+    clean: bool = Form(True),
     chunk: int = Form(120),
     overlap: int = Form(1),
 ):
@@ -642,7 +640,7 @@ async def create_job(
         "cookies": cookies,
         "language": language,
         "device": device,
-        "use_itn": use_itn,
+        "clean": clean,
         "chunk": chunk,
         "overlap": overlap,
     })

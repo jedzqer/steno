@@ -70,7 +70,7 @@
     <section class="view" id="viewNew">
       <header class="hero">
         <h2>把<em>视频与音频</em>，变成文字。</h2>
-        <p>上传本地文件或粘贴视频链接，SenseVoice 在本机完成转录——数据不出你的电脑。</p>
+        <p>上传本地文件或粘贴视频链接，Cohere Transcribe 2 Nano 在本机完成转录——数据不出你的电脑。</p>
       </header>
 
       <div class="card input-card">
@@ -134,7 +134,6 @@
             <select id="lang">
               <option value="zh" selected>中文</option>
               <option value="en">English</option>
-              <option value="yue">粤语</option>
               <option value="ja">日本語</option>
               <option value="ko">한국어</option>
               <option value="auto">自动检测</option>
@@ -149,8 +148,8 @@
             </select>
           </div>
           <label class="check itn">
-            <input type="checkbox" id="useItn" checked><span class="box"></span>
-            智能标点与数字规整
+            <input type="checkbox" id="cleanMode" checked><span class="box"></span>
+            整理模式（减少口头语和重复）
           </label>
           <details class="adv">
             <summary>高级参数</summary>
