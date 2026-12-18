@@ -229,6 +229,18 @@ AUDIO_EXTENSIONS = {'.wav', '.mp3', '.flac', '.ogg', '.aac', '.m4a', '.wma'}
 DOWNLOAD_DIR = Path(__file__).resolve().parent / 'videos'
 
 
+def normalize_source(text):
+    """从 B 站的【标题】分享文案中提取链接，保留分 P 等参数和原始本地路径。"""
+    value = text.strip()
+    match = re.fullmatch(
+        r'【.*】\s*(https?://(?:(?:[\w-]+\.)*bilibili\.com|b23\.tv)/\S+)',
+        value, re.IGNORECASE | re.DOTALL,
+    )
+    if match:
+        return match.group(1)
+    return value if is_url(value) else text
+
+
 def is_url(text):
     """判断输入是否为视频网站链接。"""
     return text.startswith(('http://', 'https://', 'www.'))
@@ -406,6 +418,7 @@ def main():
     parser.add_argument('--overlap', type=int, default=1, help='分块重叠（秒）')
 
     args = parser.parse_args()
+    args.input = normalize_source(args.input)
 
     if is_url(args.input):
         try:

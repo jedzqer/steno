@@ -616,7 +616,10 @@ async def create_job(
         url = url.strip()
         if not url:
             raise HTTPException(400, "请填写视频链接")
-        if not (url.startswith(("http://", "https://", "www."))):
+        if TV is None:
+            raise HTTPException(500, f"后端依赖不可用，无法下载：{TV_ERROR}")
+        url = TV.normalize_source(url)
+        if not TV.is_url(url):
             raise HTTPException(400, "链接需以 http(s):// 或 www. 开头")
         if importlib.util.find_spec("yt_dlp") is None:
             raise HTTPException(400, "未安装 yt-dlp（pip install yt-dlp）")

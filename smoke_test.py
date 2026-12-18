@@ -4,6 +4,7 @@
 （不需要 pytest，只用项目自身的 fastapi/httpx 依赖；会写入并清理 videos/ 下的临时文件）
 """
 import contextlib
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import webui  # 与本脚本同目录，运行时自动在 sys.path 上
@@ -59,6 +60,19 @@ assert n is not None
 assert n["device"] == "cpu" and "显存" in n["why"], n
 print("OOM 降级:", n["device"], n["why"])
 
+# B 站分享文案，含嵌套标题、换行和分 P 参数
+url = "https://www.bilibili.com/video/BV1mMmDzdE8e/?p=2"
+share = f"【为什么越聪明的人，越容易沦为工具？【动物井】】 {url}"
+assert webui.TV.normalize_source(share) == url
+assert webui.TV.normalize_source("【标题】\nhttps://b23.tv/abc") == "https://b23.tv/abc"
+assert webui.TV.normalize_source("【标题】 视频.mp4") == "【标题】 视频.mp4"
+# 只检查任务登记，避免后台线程实际下载或转录测试数据。
+webui.JOB_QUEUE.put = Mock()
+client = TestClient(webui.app)
+r = client.post("/api/jobs", data={"mode": "url", "url": share})
+assert r.status_code == 200 and webui.JOBS[r.json()["id"]].source == url
+assert client.post("/api/jobs", data={"mode": "url", "url": "【只有标题】"}).status_code == 400
+
 # ---------- 2) 用假 TV 驱动 _transcribe_with_fallbacks ----------
 calls = []
 
@@ -87,7 +101,6 @@ assert calls[1] == (True, 120, True)    # OOM → 回落 CPU（同参数）
 assert calls[2] == (False, 120, True)   # 空结果 → 关 ITN
 
 # ---------- 3) 重试接口：复用媒体 ----------
-client = TestClient(webui.app)
 
 media = webui.DOWNLOAD_DIR / "_smoke_media.m4a"
 media.write_bytes(b"x" * 100)
