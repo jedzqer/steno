@@ -1,0 +1,10 @@
+transformers>=5.27,<5.28
+huggingface-hub>=2.4,<3
+torch
+numpy
+soundfile
+jinja2
+yt-dlp
+fastapi
+uvicorn
+python-multipart

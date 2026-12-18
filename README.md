@@ -18,8 +18,10 @@ Windows CMD 下首次安装如下。首次加载自动下载约 933 MB 模型到
 ```bash
 python -m venv .venv
 .venv\Scripts\activate.bat
-python -m pip install torch soundfile yt-dlp fastapi uvicorn python-multipart "transformers>=5.27,<5.28"
+python -m pip install -r requirements.txt
 ```
+
+从旧版迁移时，无需安装 FunASR、ModelScope 或单独下载 SenseVoice 源码。冒烟测试额外需要 `httpx`。
 
 ## 使用方法
 
