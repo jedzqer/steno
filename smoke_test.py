@@ -156,6 +156,7 @@ assert len(webui.JOBS) <= webui.MAX_JOBS
 
 # ---------- 6) Nano 的语言、模式及长音频分段还原 ----------
 import numpy as np
+import torch
 import transcribe_video as tv
 
 for lang, clean, expected_lang, mode in [
@@ -195,6 +196,34 @@ processor.decode.assert_called_once_with(
     [[1], [2], [3], [4], [5, 6]], skip_special_tokens=True,
     audio_chunk_index=[(0, i) for i in range(5)]
 )
+
+# GPU 预留的缓存也可复用。第二批 OOM 后只缩小失败批次，不重复首批。
+model.device = torch.device("cuda:0")
+with patch("torch.cuda.mem_get_info", return_value=(1400 << 20, 4096 << 20)), \
+     patch("torch.cuda.memory_reserved", return_value=1500 << 20), \
+     patch("torch.cuda.memory_allocated", return_value=900 << 20):
+    assert tv._nano_batch_size(model.device) == 8
+    with patch("torch.cuda.memory_reserved", return_value=900 << 20):
+        assert tv._nano_batch_size(model.device) == 4
+assert tv._nano_batch_size(torch.device("cpu")) == 4
+
+processor.reset_mock()
+processor.feature_extractor._split_audio_chunks_energy.return_value = [
+    torch.tensor([i]) for i in range(12)
+]
+model.generate.side_effect = [torch.arange(8)[:, None], torch.cuda.OutOfMemoryError(),
+                              torch.tensor([[8], [9]]), torch.tensor([[10], [11]])]
+progress = []
+with patch("soundfile.read", return_value=(audio, 16000)), \
+     patch.object(tv, "_nano_batch_size", return_value=8), patch("torch.cuda.empty_cache") as clear:
+    tv.transcribe_audio("sample.wav", model, processor,
+                        progress_cb=lambda i, total, name: progress.append((i, total)))
+    clear.assert_called_once()
+assert [[x.item() for x in c.args[0]] for c in processor.apply_transcription_request.call_args_list] == [
+    list(range(8)), [8, 9, 10, 11], [8, 9], [10, 11]
+]
+assert progress == [(8, 12), (10, 12), (12, 12)]
+assert processor.decode.call_args.args[0] == [[i] for i in range(12)]
 
 # ---------- 7) 清理本脚本产生的临时文件 ----------
 _cleanup()

@@ -62,7 +62,7 @@ main()
 
 ## 关键设计决策（勿随意更改）
 
-- 默认按 Nano 的低能量切点分段，4 段一批，依赖 Transformers 5.27 的 _split_audio_chunks_energy。
+- 默认按 Nano 的低能量切点分段，CUDA 显存充足时 8 段一批，其余情况 4 段一批，依赖 Transformers 5.27 的 _split_audio_chunks_energy。
 - torch、transformers、soundfile 等重型依赖惰性加载。
 - **模型后台预加载**：WebUI 启动后用后台线程加载模型（`--no-preload` 可关闭），`/api/info` 里的 `model_loading` / `cuda_checked` 反映探测进度；`_MODELS` 仍按设备缓存，同一设备只加载一次
 - **yt-dlp 用 Python API 而非子进程**：`YoutubeDL(opts)` + `extract_info(url, download=True)`，最终路径取 `info['requested_downloads'][0]['filepath']`（含合并/后处理）。`noplaylist=True` 防止播放列表整包下载。`download_video()` 另有可选 `progress_cb(status, downloaded, total, speed)` 供 WebUI 展示进度（默认 None，不影响 CLI）
@@ -74,7 +74,7 @@ main()
 转录阶段失败不会直接放弃，而是按固定阶梯逐级降级重试，由 `webui.py` 的 `_next_attempt()` 计算下一次尝试的参数：
 
 ```text
-OOM / 显存不足          → 立刻回落 CPU（其余参数不变）
+OOM / 显存不足          → 自动分段先缩小批量重试，仍失败则回落 CPU
 其他异常（首次）        → 同参数重试一次
 仍然异常                → 切换到原话模式（clean=False）后重试
 仍然异常                → 手动分块减半（下限 30s）后重试

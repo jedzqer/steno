@@ -150,6 +150,17 @@ def _merge_overlapped(prev_text, next_text, max_overlap_chars):
     return prev_text + next_text
 
 
+def _nano_batch_size(device):
+    """模型已加载，计入 PyTorch 可复用的空闲缓存。"""
+    if device.type != "cuda":
+        return 4
+    import torch
+    free, _ = torch.cuda.mem_get_info(device)
+    reusable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    # RTX 3050 上 8 段峰值预留约 2722 MiB，其中模型已占约 900 MiB。
+    return 8 if free + reusable >= 1900 * 1024**2 else 4
+
+
 def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
                      chunk_sec=0, overlap_sec=1,
                      progress_cb=None, stop_event=None):
@@ -159,7 +170,7 @@ def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
     分块按 stride 滑动、相邻块带 overlap_sec 重叠：重叠区语音被转录两次，
     拼接时按“去标点/空白后的最长尾首重复”剪掉后块头部，避免边界处重复字词。
 
-    progress_cb(index, total, name): 每完成一段回调一次。
+    progress_cb(index, total, name): 自动分段每批完成后回调，手动分块每段开始前回调。
     stop_event(threading.Event): 置位时取消转录。
     """
     import soundfile as sf
@@ -176,6 +187,7 @@ def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
         data = sr = None
     if data is None or sr != SAMPLE_RATE:
         data, sr = decode_audio_with_ffmpeg(audio_path)
+
     def generate(audio):
         inputs = processor.apply_transcription_request(
             audio, language=None if language == "auto" else language,
@@ -186,17 +198,29 @@ def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
     if chunk_sec == 0:
         # 复用 Nano 的切点算法，避免整段长录音的频谱和解码缓存同时驻留。
         chunks = processor.feature_extractor._split_audio_chunks_energy(torch.from_numpy(data))
-        batch_size = 4
+        batch_size = _nano_batch_size(model.device)
         rows = []
+        start = 0
         with torch.inference_mode():
-            for start in range(0, len(chunks), batch_size):
+            while start < len(chunks):
                 if stop_event is not None and stop_event.is_set():
                     raise TranscriptionCancelled()
                 batch = [c.numpy() for c in chunks[start:start + batch_size]]
-                outputs, _ = generate(batch)
-                rows.extend(outputs.tolist())
-                if progress_cb:
-                    progress_cb(start + len(batch), len(chunks), Path(audio_path).stem)
+                try:
+                    outputs, _ = generate(batch)
+                except torch.cuda.OutOfMemoryError:
+                    if model.device.type != "cuda" or len(batch) == 1:
+                        raise
+                    batch_size = len(batch) // 2
+                else:
+                    rows.extend(outputs.tolist())
+                    start += len(batch)
+                    if progress_cb:
+                        progress_cb(start, len(chunks), Path(audio_path).stem)
+                    continue
+                # 离开异常处理后再清缓存，避免 traceback 持有失败批次的张量。
+                torch.cuda.empty_cache()
+                print(f"显存不足，改为每批 {batch_size} 段重试")
         if not rows:
             return ""
         # 所有批次都属于同一条音频，交给官方解码器统一拼接。
