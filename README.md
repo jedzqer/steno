@@ -18,7 +18,7 @@ Windows CMD 下首次安装如下。首次加载自动下载约 933 MB 模型到
 ```bash
 python -m venv .venv
 .venv\Scripts\activate.bat
-python -m pip install torch soundfile yt-dlp fastapi uvicorn python-multipart "transformers>=5.27,<6"
+python -m pip install torch soundfile yt-dlp fastapi uvicorn python-multipart "transformers>=5.27,<5.28"
 ```
 
 ## 使用方法
@@ -38,7 +38,7 @@ python webui.py --no-preload   # 不在后台预加载模型（默认后台预�
 
 ### 容错与重试
 
-- **转录失败自动降级**：显存不足会直接回落 CPU；其他失败会依次尝试「同参数重试 → 切换到原话模式 → 分块减半 → 回落 CPU」，每次降级都在界面上说明原因
+- **转录失败自动降级**：显存不足会直接回落 CPU；其他失败会依次尝试「同参数重试 → 切换到原话模式 → 手动分块减半 → 回落 CPU」，每次降级都在界面上说明原因
 - **重试按钮**：失败/取消的任务显示「重试」，已完成的任务显示「重新转录」
 - **不重复下载**：重新转录直接复用 `videos/` 里已下载/已上传的媒体文件，跳过下载阶段；同一 URL 重复提交时，若文件已存在也直接跳过下载
 - 历史记录卡片上的「重新转录」同样复用已有媒体
@@ -85,6 +85,6 @@ python transcribe_video.py "audio.wav" -o "result.txt"
 
 - **启动速度：** torch / transformers / soundfile 等重型依赖均为惰性导入（用到的函数内部再 import），`python transcribe_video.py --help` 与 WebUI 启动均在 1 秒内完成；模型与 torch 的加载放到后台线程，不阻塞界面
 - **URL 下载：** 基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 的 Python API，默认选最优画质并与音轨合并为 mp4；`--audio-only` 仅拉取音轨
-- 默认每块 120 秒，重叠 1 秒。Nano 处理器会将超过 35 秒的输入按低音量位置再切分并合并结果。
+- 默认使用 Nano 自动分段，在每段第 30 至 35 秒间寻找低音量切点，每批最多 4 段。仅手动指定 `--chunk` 秒数时使用 `--overlap`。
 - 默认中文整理模式。网页取消勾选「整理模式（减少口头语和重复）」或命令行添加 `--verbatim` 可保留原话。
 - **冒烟测试：** `python smoke_test.py` 验证降级链、重试接口、媒体复用与任务数上限（不需要 pytest）

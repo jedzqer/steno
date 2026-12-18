@@ -304,7 +304,7 @@ def _next_attempt(prev: _Attempt, exc: BaseException | None, empty: bool) -> _At
                         overlap=prev["overlap"], retried=True, why="同一参数重试一次")
     if prev["clean"]:
         return _Attempt(device=prev["device"], clean=False, chunk=prev["chunk"],
-                        overlap=prev["overlap"], retried=retried, why="切换到原话模式 后重试")
+                        overlap=prev["overlap"], retried=retried, why="切换到原话模式后重试")
     if prev["chunk"] > 30:
         return _Attempt(device=prev["device"], clean=prev["clean"],
                         chunk=max(30, prev["chunk"] // 2), overlap=prev["overlap"],
@@ -335,7 +335,7 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
     attempt: _Attempt | None = _Attempt(
         device=str(o.get("device", "auto")),
         clean=bool(o.get("clean", True)),
-        chunk=_as_int(o.get("chunk", 120), 120),
+        chunk=_as_int(o.get("chunk", 0), 0),
         overlap=_as_int(o.get("overlap", 1), 1),
         why="首次尝试",
         retried=False,
@@ -570,7 +570,7 @@ DEFAULT_OPTIONS = {
     "language": "zh",
     "device": "auto",
     "clean": True,
-    "chunk": 120,
+    "chunk": 0,
     "overlap": 1,
 }
 
@@ -605,7 +605,7 @@ async def create_job(
     language: str = Form("zh"),
     device: str = Form("auto"),
     clean: bool = Form(True),
-    chunk: int = Form(120),
+    chunk: int = Form(0),
     overlap: int = Form(1),
 ):
     if mode not in ("file", "url"):

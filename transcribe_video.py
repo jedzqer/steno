@@ -123,6 +123,7 @@ def _significant_text(s):
 def _merge_overlapped(prev_text, next_text, max_overlap_chars):
     """合并相邻分块的转录文本，剪掉后块头部与前块尾部重复的重叠区内容。
 
+    默认使用 Nano 的低能量切点，按批推理。手动指定秒数时，
     分块按 stride 滑动时，相邻两块有 overlap_sec 秒的重叠音频，同一段话会被
     转录两次，直接拼接会在边界处出现重复字词。这里将两侧文本做“去空白/标点”
     归一化后，寻找最长的 尾部==头部 重复（至少 2 个有效字符，避免单字巧合），
@@ -150,10 +151,11 @@ def _merge_overlapped(prev_text, next_text, max_overlap_chars):
 
 
 def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
-                     chunk_sec=120, overlap_sec=1,
+                     chunk_sec=0, overlap_sec=1,
                      progress_cb=None, stop_event=None):
     """转录音频文件为文本。
 
+    默认使用 Nano 的低能量切点，按批推理。手动指定秒数时，
     分块按 stride 滑动、相邻块带 overlap_sec 重叠：重叠区语音被转录两次，
     拼接时按“去标点/空白后的最长尾首重复”剪掉后块头部，避免边界处重复字词。
 
@@ -174,6 +176,33 @@ def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
         data = sr = None
     if data is None or sr != SAMPLE_RATE:
         data, sr = decode_audio_with_ffmpeg(audio_path)
+    def generate(audio):
+        inputs = processor.apply_transcription_request(
+            audio, language=None if language == "auto" else language,
+            transcript_mode="clean" if clean else "verbatim",
+        ).to(model.device, dtype=model.dtype)
+        return model.generate(**inputs), inputs["audio_chunk_index"]
+
+    if chunk_sec == 0:
+        # 复用 Nano 的切点算法，避免整段长录音的频谱和解码缓存同时驻留。
+        chunks = processor.feature_extractor._split_audio_chunks_energy(torch.from_numpy(data))
+        batch_size = 4
+        rows = []
+        with torch.inference_mode():
+            for start in range(0, len(chunks), batch_size):
+                if stop_event is not None and stop_event.is_set():
+                    raise TranscriptionCancelled()
+                batch = [c.numpy() for c in chunks[start:start + batch_size]]
+                outputs, _ = generate(batch)
+                rows.extend(outputs.tolist())
+                if progress_cb:
+                    progress_cb(start + len(batch), len(chunks), Path(audio_path).stem)
+        if not rows:
+            return ""
+        # 所有批次都属于同一条音频，交给官方解码器统一拼接。
+        indices = [(0, i) for i in range(len(rows))]
+        return processor.decode(rows, skip_special_tokens=True, audio_chunk_index=indices)[0]
+
     if not 0 <= overlap_sec < chunk_sec:
         raise ValueError("重叠时长必须非负且小于分块时长")
     chunk_len = chunk_sec * sr
@@ -199,13 +228,9 @@ def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
         if progress_cb:
             progress_cb(i + 1, len(segments), name)
         with torch.inference_mode():
-            inputs = processor.apply_transcription_request(
-                seg, language=None if language == "auto" else language,
-                transcript_mode="clean" if clean else "verbatim",
-            ).to(model.device, dtype=model.dtype)
-            outputs = model.generate(**inputs)
+            outputs, indices = generate(seg)
             text = processor.decode(outputs, skip_special_tokens=True,
-                                    audio_chunk_index=inputs["audio_chunk_index"])[0]
+                                    audio_chunk_index=indices)[0]
         merged = _merge_overlapped(merged, text, max_overlap_chars)
     return merged
 
@@ -413,8 +438,8 @@ def main():
     parser.add_argument('--device', default='auto', help='推理设备：auto / cuda:0 / cpu')
     parser.add_argument('--language', default='zh', choices=LANGUAGES, help='识别语言，默认普通话')
     parser.add_argument('--verbatim', '--no-itn', action='store_true', help='保留口头语和重复')
-    parser.add_argument('--chunk', type=int, default=120, help='分块时长（秒）')
-    parser.add_argument('--overlap', type=int, default=1, help='分块重叠（秒）')
+    parser.add_argument('--chunk', type=int, default=0, help='0 使用 Nano 自动分段，正数为手动分块秒数')
+    parser.add_argument('--overlap', type=int, default=1, help='手动分块重叠（秒）')
 
     args = parser.parse_args()
     args.input = normalize_source(args.input)

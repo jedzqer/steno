@@ -42,7 +42,7 @@ for c in chain:
 assert chain[0][:3] == ("cuda:0", True, 120)          # 同参数重试
 assert chain[0][3] == "同一参数重试一次"
 assert chain[1][:3] == ("cuda:0", False, 120)          # 切换到原话模式
-assert chain[1][3] == "切换到原话模式 后重试"
+assert chain[1][3] == "切换到原话模式后重试"
 assert chain[2][:3] == ("cuda:0", False, 60)           # 分块减半
 assert chain[2][3] == "分块减半后重试"
 assert chain[3][:3] == ("cuda:0", False, 30)           # 再减半
@@ -171,7 +171,7 @@ for lang, clean, expected_lang, mode in [
     # 重采样后略超过 120 秒，不应单独转录几乎全是重叠内容的尾段。
     audio = np.zeros(120 * 16000 + 30, dtype=np.float32)
     with patch("soundfile.read", return_value=(audio, 16000)):
-        assert tv.transcribe_audio("sample.wav", model, processor, lang, clean) == "合并后的文本"
+        assert tv.transcribe_audio("sample.wav", model, processor, lang, clean, chunk_sec=120) == "合并后的文本"
     processor.apply_transcription_request.assert_called_once()
     assert len(processor.apply_transcription_request.call_args.args[0]) == len(audio)
     assert processor.apply_transcription_request.call_args.kwargs == {
@@ -180,6 +180,21 @@ for lang, clean, expected_lang, mode in [
     processor.decode.assert_called_once_with(
         model.generate.return_value, skip_special_tokens=True, audio_chunk_index=chunks
     )
+
+# 自动分段不使用旧的重叠去重，跨批次按原序解码。
+processor, model = Mock(), Mock()
+processor.feature_extractor._split_audio_chunks_energy.return_value = [Mock() for _ in range(5)]
+processor.apply_transcription_request.return_value.to.return_value = {"audio_chunk_index": []}
+model.generate.side_effect = [Mock(tolist=lambda: [[1], [2], [3], [4]]),
+                              Mock(tolist=lambda: [[5, 6]])]
+processor.decode.return_value = ["自动分段"]
+with patch("soundfile.read", return_value=(audio, 16000)):
+    assert tv.transcribe_audio("sample.wav", model, processor) == "自动分段"
+assert [len(c.args[0]) for c in processor.apply_transcription_request.call_args_list] == [4, 1]
+processor.decode.assert_called_once_with(
+    [[1], [2], [3], [4], [5, 6]], skip_special_tokens=True,
+    audio_chunk_index=[(0, i) for i in range(5)]
+)
 
 # ---------- 7) 清理本脚本产生的临时文件 ----------
 _cleanup()

@@ -208,8 +208,8 @@ function collectOpts(fd) {
   fd.append('language', $('#lang').value);
   fd.append('device', $('#device').value);
   fd.append('clean', $('#cleanMode').checked);
-  fd.append('chunk', Math.max(30, Math.min(600, +$('#chunk').value || 120)));
-  fd.append('overlap', Math.max(0, Math.min(30, +$('#overlap').value || 1)));
+  fd.append('chunk', Math.max(0, Math.min(600, +$('#chunk').value || 0)));
+  fd.append('overlap', Math.max(0, Math.min(30, +$('#overlap').value || 0)));
   return fd;
 }
 function setStartDisabled(disabled) { $('#startBtn').disabled = disabled; }
