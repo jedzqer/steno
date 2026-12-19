@@ -372,7 +372,7 @@ button { font-family: inherit; }
 .opt { display: flex; flex-direction: column; gap: 6px; }
 .opt label { font-size: 12px; color: var(--muted); letter-spacing: 0.5px; }
 .opt.inline { flex-direction: row; align-items: center; gap: 9px; }
-.opt select, .opt input[type="number"] {
+.opt select, .opt input[type="text"], .opt input[type="number"] {
   min-width: 120px; height: 37px; padding: 0 11px;
   border: 1.5px solid var(--border-strong); border-radius: var(--wobble);
   background: #fffdf4; color: var(--ink);

@@ -119,8 +119,8 @@ function chipEl(label, type) {
   return h('span', { class: `chip ${type}` }, h('i'), label);
 }
 function startHintText(i) {
-  if (!i.backend_ok) return '后端依赖缺失，请先安装 torch / transformers';
-  if (!i.model_loaded) return i.model_loading ? '正在后台加载模型，稍等片刻即可提交任务' : '首次加载需联网下载约 933 MB 模型';
+  if (!i.backend_ok) return i.backend_error || '转录暂不可用';
+  if (!i.model_loaded) return i.model_loading ? '正在后台加载模型，稍等片刻即可提交任务' : '提交任务后加载模型';
   if (!i.ffmpeg) return '未检测到 FFmpeg，视频文件将无法提取音频';
   return '';
 }
@@ -128,15 +128,13 @@ function renderInfo() {
   const i = state.info;
   if (!i) return;
   const chips = [];
-  if (i.cuda === true) {
-    chips.push(chipEl('GPU · CUDA 就绪', 'ok'));
-  } else if (i.cuda === false) {
+  if (i.backend && i.backend !== 'cpu') {
+    chips.push(chipEl('GPU · ' + i.backend.toUpperCase(), 'ok'));
+  } else if (i.backend) {
     chips.push(chipEl('CPU 模式', 'warn'));
-  } else {
-    chips.push(chipEl('GPU 探测中…', 'warn'));
   }
   if (!i.backend_ok) {
-    chips.push(chipEl('后端依赖缺失', 'err'));
+    chips.push(chipEl('转录暂不可用', 'err'));
   } else if (i.model_loaded) {
     chips.push(chipEl('模型已加载', 'ok'));
   } else if (i.model_loading) {
@@ -151,7 +149,7 @@ function renderInfo() {
 }
 // 状态芯片的签名：只有相关字段变化时才重绘，避免无意义的界面抖动
 function infoSignature(i) {
-  return [i.backend_ok, i.cuda, i.model_loaded, i.model_loading, i.ffmpeg, i.yt_dlp].join('|');
+  return [i.backend_ok, i.backend_error, i.backend, i.model_loaded, i.model_loading, i.ffmpeg, i.yt_dlp].join('|');
 }
 let infoSig = '';
 async function loadInfo() {
@@ -207,7 +205,9 @@ function collectOpts(fd) {
   fd.append('cookies', $('#cookiesFrom').value);
   fd.append('language', $('#lang').value);
   fd.append('device', $('#device').value);
-  fd.append('clean', $('#cleanMode').checked);
+  fd.append('use_context', $('#useContext')?.checked ?? true);
+  fd.append('prompt', $('#prompt')?.value.trim() ?? '');
+  fd.append('vocabulary', $('#vocabulary')?.value.trim() ?? '');
   fd.append('chunk', Math.max(0, Math.min(600, +$('#chunk').value || 0)));
   fd.append('overlap', Math.max(0, Math.min(30, +$('#overlap').value || 0)));
   return fd;
@@ -215,6 +215,11 @@ function collectOpts(fd) {
 function setStartDisabled(disabled) { $('#startBtn').disabled = disabled; }
 function watchJob(id) { if (id) state.watching.add(id); }
 function startJob() {
+  if (state.info && !state.info.backend_ok) {
+    toast(startHintText(state.info), 'warn');
+    loadInfo();
+    return;
+  }
   if (state.serverDown) { toast('服务已停止，请重新启动 webui.py', 'err'); return; }
   if (state.uploading) { toast('正在上传文件，请等待完成或取消上传', 'warn'); return; }
   if (state.submitting) { toast('正在提交，请稍候…', 'warn'); return; }

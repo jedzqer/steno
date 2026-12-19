@@ -2,7 +2,6 @@
 /SenseVoice-official/
 
 # Python 缓存
-.venv/
 .pytest_cache/
 __pycache__/
 *.pyc
@@ -34,3 +33,5 @@ videos/
 
 # 转录输出
 *_out.txt
+
+/models/

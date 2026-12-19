@@ -8,7 +8,7 @@
 
 1. 接受本地媒体文件 **或视频网站 URL**（URL 时用 yt-dlp 自动下载到 `videos/`）
 2. 用 FFmpeg 提取 16kHz 单声道音频
-3. 用 Cohere Transcribe 2 Nano 模型分块转录为文字，保存为 `_out.txt`
+3. 用 Qwen3-ASR-1.7B GGUF 模型分块转录为文字，保存为 `_out.txt`
 
 核心脚本：`transcribe_video.py`（全部业务逻辑）；`webui.py` 是其上的 FastAPI 网页封装。项目文档（README、本文件）均为中文。
 
@@ -43,11 +43,11 @@ python webui.py --port 9000 --no-browser
 
 ## 环境依赖
 
-- Windows + Python 3.11+，本机使用 .venv/Scripts/python.exe
+- Windows + Python 3.11+，本机使用全局 Python 环境（不使用项目 .venv）
 - **FFmpeg**：必须在 PATH 中（提取音频、解码 m4a/aac 等 libsndfile 不支持的格式）
 - 依赖见 README.md
-- MODEL_ID 指向 CohereLabs/cohere-transcribe-2.0-nano，使用 Hugging Face 缓存
-- GPU：自动检测 CUDA（`--device cpu` 可强制 CPU）
+- models/ 下优先加载 Qwen3-ASR-1.7B-Q6_K.gguf
+- GPU：自动检测 CUDA 或 Vulkan（`--device cpu` 可强制 CPU）
 
 ## transcribe_video.py 内部流程
 
@@ -55,15 +55,14 @@ python webui.py --port 9000 --no-browser
 main()
  ├─ is_url(input)? ──是──> download_video()  # yt-dlp Python API，存到 videos/，已存在则跳过
  ├─ 按扩展名判断视频/音频（VIDEO_EXTENSIONS / AUDIO_EXTENSIONS）
- ├─ load_model()                             # 返回模型与 processor
- ├─ 视频 → ffmpeg 提取 16kHz wav 临时文件（转录后清理）
+ ├─ load_model()                             # 返回 transcribe_cpp.Model
+ ├─ FFmpeg 解码为单声道 16 kHz float32 PCM
  └─ transcribe_audio()                       # 分块（默认按低能量切点）推理 → 拼接
 ```
 
 ## 关键设计决策（勿随意更改）
 
-- 默认按 Nano 的低能量切点分段，CUDA 显存充足时 8 段一批，其余情况 4 段一批，依赖 Transformers 5.27 的 _split_audio_chunks_energy。
-- torch、transformers、soundfile 等重型依赖惰性加载。
+- 按低能量切点分段，串行推理，向下一段传递最多 300 字前文。
 - **模型后台预加载**：WebUI 启动后用后台线程加载模型（`--no-preload` 可关闭），`/api/info` 里的 `model_loading` / `cuda_checked` 反映探测进度；`_MODELS` 仍按设备缓存，同一设备只加载一次
 - **yt-dlp 用 Python API 而非子进程**：`YoutubeDL(opts)` + `extract_info(url, download=True)`，最终路径取 `info['requested_downloads'][0]['filepath']`（含合并/后处理）。`noplaylist=True` 防止播放列表整包下载。`download_video()` 另有可选 `progress_cb(status, downloaded, total, speed)` 供 WebUI 展示进度（默认 None，不影响 CLI）
 - **WebUI 架构**：`webui.py` 完全复用 `transcribe_video.py`（导入为模块），不重复实现业务逻辑。单 worker 线程串行消费任务队列（GPU 推理串行化）；模型进程内缓存只加载一次；取消通过 `stop_event`（转录阶段核心脚本原生支持；下载阶段 WebUI 在 progress_cb 里抛 `yt_dlp.utils.DownloadCancelled` 沿 hook 传播中断）；前端为 static/ 下原生三件套，无构建步骤，轮询 `/api/jobs` 展示进度
@@ -74,15 +73,15 @@ main()
 转录阶段失败不会直接放弃，而是按固定阶梯逐级降级重试，由 `webui.py` 的 `_next_attempt()` 计算下一次尝试的参数：
 
 ```text
-OOM / 显存不足          → 自动分段先缩小批量重试，仍失败则回落 CPU
+OOM / 显存不足          → 回落 CPU
 其他异常（首次）        → 同参数重试一次
-仍然异常                → 切换到原话模式（clean=False）后重试
+仍然异常                → 关闭前文提示（use_context=False）后重试
 仍然异常                → 手动分块减半（下限 30s）后重试
 仍然异常                → 回落 CPU 重试
 ```
 
-- 每次降级都会更新 `job.message`（前端可见），并调用 `torch.cuda.empty_cache()` 释放显存
-- 空结果（无异常但转出空文本）不浪费一次同参数重试，直接走“切换到原话模式”
+- 每次降级都会更新 `job.message`（前端可见）
+- 空结果（无异常但转出空文本）不浪费一次同参数重试，直接走“关闭前文提示”
 - 阶梯耗尽后抛 `RuntimeError(f"转录失败（已尝试 {n} 次）：...")`，任务标记为 error，前端显示错误摘要 + “重试”按钮
 
 ## 重试 / 复用媒体
@@ -101,11 +100,7 @@ OOM / 显存不足          → 自动分段先缩小批量重试，仍失败则
 
 ## 注意事项 / 已知坑
 
-- libsndfile（soundfile 底层）不支持 AAC/M4A/WMA 等格式，`sf.read` 会报 `Format not recognised`；
-  且 Nano 要求 16kHz 输入。因此 `transcribe_audio()` 对 soundfile 读不出或非 16kHz 的音频
-  统一回落到 `decode_audio_with_ffmpeg()`（ffmpeg 管道解码 + 重采样到 16kHz），勿绕过；
-  否则 yt-dlp `--audio-only` 下载的 m4a（通常是 44.1kHz AAC）会在读取阶段直接失败
-
+- 所有输入经 FFmpeg 解码，包括 AAC、M4A、WMA。
 - `videos/`、所有媒体文件和 `*_out.txt` 均被 gitignore，仓库里看不到测试产物是正常的
 - Windows 控制台（GBK 代码页）下直接 `print` emoji 会崩，已有 `errors='replace'` 兜底；测试时管道捕获的中文乱码是显示问题，不是 bug
 - yt-dlp 需保持更新（`pip install -U yt-dlp`）：站点解析规则随平台反爬变化频繁，旧版本常见 DownloadError

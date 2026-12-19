@@ -4,12 +4,12 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 
-MODEL_ID = "CohereLabs/cohere-transcribe-2.0-nano"
+MODEL_DIR = Path(__file__).resolve().parent / "models"
+DEFAULT_MODEL = "Qwen3-ASR-1.7B-Q6_K.gguf"
 LANGUAGES = ("auto", "zh", "en", "ja", "ko", "ar", "de", "el", "es", "fr", "it", "nl", "pl", "pt", "vi")
 
 
@@ -78,16 +78,11 @@ def extract_audio_from_video(video_path, output_audio_path, stop_event=None):
             proc.wait(timeout=5)
 
 
-SAMPLE_RATE = 16000   # Nano 模型要求的音频采样率
+SAMPLE_RATE = 16000
 
 
 def decode_audio_with_ffmpeg(audio_path, sr=SAMPLE_RATE):
-    """用 ffmpeg 将任意音频/视频解码为 sr 采样率、单声道的 float32 PCM 波形。
-
-    libsndfile（soundfile 底层）不支持 AAC/M4A 等 yt-dlp 常见下载格式
-    （sf.read 会报 Format not recognised），此类文件必须经 ffmpeg 解码；
-    同时统一重采样到模型要求的 16kHz。返回 (numpy.float32 波形, 采样率)。
-    """
+    """用 ffmpeg 将音频或视频解码为单声道 float32 PCM。"""
     import numpy as np
 
     cmd = [
@@ -123,7 +118,6 @@ def _significant_text(s):
 def _merge_overlapped(prev_text, next_text, max_overlap_chars):
     """合并相邻分块的转录文本，剪掉后块头部与前块尾部重复的重叠区内容。
 
-    默认使用 Nano 的低能量切点，按批推理。手动指定秒数时，
     分块按 stride 滑动时，相邻两块有 overlap_sec 秒的重叠音频，同一段话会被
     转录两次，直接拼接会在边界处出现重复字词。这里将两侧文本做“去空白/标点”
     归一化后，寻找最长的 尾部==头部 重复（至少 2 个有效字符，避免单字巧合），
@@ -150,112 +144,109 @@ def _merge_overlapped(prev_text, next_text, max_overlap_chars):
     return prev_text + next_text
 
 
-def _nano_batch_size(device):
-    """模型已加载，计入 PyTorch 可复用的空闲缓存。"""
-    if device.type != "cuda":
-        return 4
-    import torch
-    free, _ = torch.cuda.mem_get_info(device)
-    reusable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-    # RTX 3050 上 8 段峰值预留约 2722 MiB，其中模型已占约 900 MiB。
-    return 8 if free + reusable >= 1900 * 1024**2 else 4
+def model_path():
+    preferred = MODEL_DIR / DEFAULT_MODEL
+    if preferred.is_file():
+        return preferred
+    files = list(MODEL_DIR.glob("Qwen3-ASR-1.7B-*.gguf"))
+    if len(files) > 1:
+        raise RuntimeError(f"请仅保留一个 Qwen3-ASR 模型，或放入 {DEFAULT_MODEL}")
+    if not files:
+        raise RuntimeError(f"请将 {DEFAULT_MODEL} 放入 {MODEL_DIR}")
+    return files[0]
 
 
-def transcribe_audio(audio_path, model, processor, language="zh", clean=True,
-                     chunk_sec=0, overlap_sec=1,
-                     progress_cb=None, stop_event=None):
-    """转录音频文件为文本。
+def resolve_device(device="auto"):
+    import transcribe_cpp as engine
+    if device in ("auto", "gpu"):
+        for backend in ("cuda", "vulkan"):
+            if engine.backend_available(backend):
+                return backend
+        if device == "gpu":
+            raise RuntimeError("未检测到可用的 GPU 后端")
+        return "cpu"
+    return "cuda" if device == "cuda:0" else device
 
-    默认使用 Nano 的低能量切点，按批推理。手动指定秒数时，
-    分块按 stride 滑动、相邻块带 overlap_sec 重叠：重叠区语音被转录两次，
-    拼接时按“去标点/空白后的最长尾首重复”剪掉后块头部，避免边界处重复字词。
 
-    progress_cb(index, total, name): 自动分段每批完成后回调，手动分块每段开始前回调。
-    stop_event(threading.Event): 置位时取消转录。
-    """
-    import soundfile as sf
-    import torch
+def load_model(device="auto"):
+    import transcribe_cpp as engine
+    backend = resolve_device(device)
+    path = str(model_path())
+    for candidate in engine.backends():
+        if candidate.kind == backend and candidate.device_type == "gpu":
+            return engine.Model(path, device=candidate)
+    return engine.Model(path, backend=backend)
 
-    # libsndfile 不支持 m4a/aac 等格式（报 Format not recognised），且模型要求 16kHz：
-    # soundfile 读不出、或采样率非 16kHz 的音频统一回落到 ffmpeg 解码 + 重采样
-    data = sr = None
-    try:
-        data, sr = sf.read(audio_path, dtype='float32')
-        if len(data.shape) > 1:
-            data = data.mean(axis=1)
-    except RuntimeError:            # soundfile 的 LibsndfileError 等均继承 RuntimeError
-        data = sr = None
-    if data is None or sr != SAMPLE_RATE:
-        data, sr = decode_audio_with_ffmpeg(audio_path)
 
-    def generate(audio):
-        inputs = processor.apply_transcription_request(
-            audio, language=None if language == "auto" else language,
-            transcript_mode="clean" if clean else "verbatim",
-        ).to(model.device, dtype=model.dtype)
-        return model.generate(**inputs), inputs["audio_chunk_index"]
+def _segments(audio, chunk_sec, overlap_sec):
+    """自动模式在最后 10 秒寻找能量最低的 200 ms 窗口。"""
+    import numpy as np
+    if not 0 <= chunk_sec <= 600 or not 0 <= overlap_sec <= 30:
+        raise ValueError("分块范围 0–600 秒，重叠范围 0–30 秒")
+    size = (chunk_sec or 60) * SAMPLE_RATE
+    overlap = min(overlap_sec * SAMPLE_RATE, size // 2)
+    start = 0
+    while start < len(audio):
+        end = min(start + size, len(audio))
+        if not chunk_sec and end < len(audio):
+            window = SAMPLE_RATE // 5
+            tail = audio[end - 10 * SAMPLE_RATE:end].reshape(-1, window)
+            quiet = int(np.argmin(np.mean(tail ** 2, axis=1)))
+            end += (quiet - len(tail)) * window + window // 2
+        yield start, end
+        if end == len(audio):
+            break
+        start = end - overlap
 
-    if chunk_sec == 0:
-        # 复用 Nano 的切点算法，避免整段长录音的频谱和解码缓存同时驻留。
-        chunks = processor.feature_extractor._split_audio_chunks_energy(torch.from_numpy(data))
-        batch_size = _nano_batch_size(model.device)
-        rows = []
-        start = 0
-        with torch.inference_mode():
-            while start < len(chunks):
+
+def transcribe_audio(audio_path, model, language="zh", clean=True,
+                     chunk_sec=0, overlap_sec=1, progress_cb=None, stop_event=None,
+                     prompt="", vocabulary="", use_context=True):
+    import numpy as np
+    import transcribe_cpp as engine
+
+    audio, _ = decode_audio_with_ffmpeg(audio_path)
+    segments = list(_segments(audio, chunk_sec, overlap_sec))
+    words = [w.strip() for w in re.split(r"[,，、\n]", vocabulary) if w.strip()]
+    options = dict(language=None if language == "auto" else language, vocabulary=words or None)
+    if model.supports("transcript_style"):
+        options["transcript_style"] = "clean" if clean else "verbatim"
+    merged = history = ""
+    # 为短片段限制 KV 缓存，同时给长片段留足输出空间。
+    with model.session(n_ctx=max(4096, chunk_sec * 32 + 2048)) as session:
+        done = threading.Event()
+
+        def monitor_cancel():
+            while not done.wait(0.1):
+                if stop_event.is_set():
+                    session.cancel()
+
+        if stop_event is not None:
+            watcher = threading.Thread(target=monitor_cancel, daemon=True)
+            watcher.start()
+        try:
+            for i, (start, end) in enumerate(segments, 1):
                 if stop_event is not None and stop_event.is_set():
                     raise TranscriptionCancelled()
-                batch = [c.numpy() for c in chunks[start:start + batch_size]]
-                try:
-                    outputs, _ = generate(batch)
-                except torch.cuda.OutOfMemoryError:
-                    if model.device.type != "cuda" or len(batch) == 1:
-                        raise
-                    batch_size = len(batch) // 2
-                else:
-                    rows.extend(outputs.tolist())
-                    start += len(batch)
-                    if progress_cb:
-                        progress_cb(start, len(chunks), Path(audio_path).stem)
-                    continue
-                # 离开异常处理后再清缓存，避免 traceback 持有失败批次的张量。
-                torch.cuda.empty_cache()
-                print(f"显存不足，改为每批 {batch_size} 段重试")
-        if not rows:
-            return ""
-        # 所有批次都属于同一条音频，交给官方解码器统一拼接。
-        indices = [(0, i) for i in range(len(rows))]
-        return processor.decode(rows, skip_special_tokens=True, audio_chunk_index=indices)[0]
-
-    if not 0 <= overlap_sec < chunk_sec:
-        raise ValueError("重叠时长必须非负且小于分块时长")
-    chunk_len = chunk_sec * sr
-    stride = chunk_len - overlap_sec * sr
-
-    segments = []
-    for start in range(0, len(data), stride):
-        end = min(start + chunk_len, len(data))
-        # 不为不足一秒的新音频单独重转重叠区，保留全部尾音。
-        if len(data) - end < sr:
-            end = len(data)
-        segments.append(data[start:end])
-        if end == len(data):
-            break
-
-    max_overlap_chars = 0 if overlap_sec <= 0 else min(400, overlap_sec * 20 + 10)
-    merged = ''
-    name = Path(audio_path).stem
-    for i, seg in enumerate(segments):
-        if stop_event is not None and stop_event.is_set():
-            raise TranscriptionCancelled()
-        print(f"[{name}] 处理第 {i+1}/{len(segments)} 段...")
-        if progress_cb:
-            progress_cb(i + 1, len(segments), name)
-        with torch.inference_mode():
-            outputs, indices = generate(seg)
-            text = processor.decode(outputs, skip_special_tokens=True,
-                                    audio_chunk_index=indices)[0]
-        merged = _merge_overlapped(merged, text, max_overlap_chars)
+                clip = audio[start:end]
+                if start and np.max(np.abs(audio[max(0, start - 3 * SAMPLE_RATE):start])) < 0.001:
+                    history = ""
+                context = "\n".join(filter(None, (prompt.strip(), history)))
+                text = ""
+                if np.max(np.abs(clip)) >= 0.0001:
+                    text = session.run(clip, prompt=context or None, **options).text.strip()
+                if use_context:
+                    history = text[-300:]
+                if text:
+                    merged = _merge_overlapped(merged, text, overlap_sec * 20)
+                if progress_cb:
+                    progress_cb(i, len(segments), Path(audio_path).name)
+        except engine.Aborted as exc:
+            raise TranscriptionCancelled() from exc
+        finally:
+            done.set()
+            if stop_event is not None:
+                watcher.join()
     return merged
 
 
@@ -413,37 +404,6 @@ def download_video(url, output_dir=DOWNLOAD_DIR, audio_only=False,
     return Path(filepath)
 
 
-def resolve_device(device="auto"):
-    if device == "auto":
-        import torch
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
-    return device
-
-
-def load_model(model_dir=MODEL_ID, device="auto"):
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
-    device = resolve_device(device)
-    # 加载完整的本地快照，避免每次启动都联网探测可选配置。
-    if model_dir == MODEL_ID:
-        from huggingface_hub import snapshot_download
-        from huggingface_hub.errors import LocalEntryNotFoundError
-        files = ["model.safetensors", "config.json", "generation_config.json",
-                 "processor_config.json", "chat_template.jinja", "tokenizer.json",
-                 "tokenizer_config.json", "special_tokens_map.json",
-                 "alignment_tokenizer/tokenizer.json", "alignment_tokenizer/tokenizer_config.json"]
-        try:
-            cached = Path(snapshot_download(MODEL_ID, local_files_only=True))
-        except LocalEntryNotFoundError:
-            cached = None
-        if cached and all((cached / name).is_file() for name in files):
-            model_dir = cached
-        else:
-            model_dir = snapshot_download(MODEL_ID, allow_patterns=files)
-    processor = AutoProcessor.from_pretrained(model_dir)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(model_dir)
-    return model.to(device).eval(), processor
-
-
 def main():
     # 重定向/管道输出时 Windows 默认 GBK 编不了 emoji，降级为替换而非崩溃
     # （reconfigure 只在 io.TextIOWrapper 上存在，用 getattr 兼容存根类型）
@@ -459,13 +419,20 @@ def main():
     parser.add_argument('--cookies-from-browser', default=None, metavar='BROWSER',
                         help='下载时从指定浏览器读取 cookies（chrome/firefox/edge 等，用于需登录的站点）')
     parser.add_argument('-o', '--output', help='输出文本文件路径（可选）')
-    parser.add_argument('--device', default='auto', help='推理设备：auto / cuda:0 / cpu')
+    parser.add_argument('--device', default='auto', help='推理设备：auto / gpu / vulkan / cuda:0 / cpu')
     parser.add_argument('--language', default='zh', choices=LANGUAGES, help='识别语言，默认普通话')
-    parser.add_argument('--verbatim', '--no-itn', action='store_true', help='保留口头语和重复')
-    parser.add_argument('--chunk', type=int, default=0, help='0 使用 Nano 自动分段，正数为手动分块秒数')
-    parser.add_argument('--overlap', type=int, default=1, help='手动分块重叠（秒）')
+    parser.add_argument('--verbatim', '--no-itn', action='store_true', help='支持原话模式的模型保留口头语和重复')
+    parser.add_argument('--chunk', type=int, default=0, help='0 使用自动分段，正数为手动分块秒数')
+    parser.add_argument('--overlap', type=int, default=1, help='分块重叠（秒）')
 
+    parser.add_argument('--prompt', default='', help='主题背景')
+    parser.add_argument('--vocabulary', default='', help='专有名词，用逗号分隔')
+    parser.add_argument('--no-context', action='store_true', help='关闭跨段前文提示')
     args = parser.parse_args()
+    try:
+        model_path()
+    except RuntimeError as exc:
+        parser.error(str(exc))
     args.input = normalize_source(args.input)
 
     if is_url(args.input):
@@ -493,50 +460,35 @@ def main():
         print(f"支持的音频格式: {', '.join(AUDIO_EXTENSIONS)}")
         sys.exit(1)
 
-    # 注意：resolve_device 会触发 torch 的 import（约 10s），所以先给出提示再调用
-    print("正在加载模型（首次需要导入 torch 并读取权重，请稍候）...")
-    m, processor = load_model(device=args.device)
-    print(f"模型已就绪（{resolve_device(args.device)}）")
+    print(f"正在转录音频: {input_path}")
+    device = resolve_device(args.device)
+    while True:
+        try:
+            with load_model(device=device) as model:
+                print(f"模型已就绪（{model.device.description}）")
+                text = transcribe_audio(
+                    str(input_path), model, language=args.language,
+                    prompt=args.prompt, vocabulary=args.vocabulary,
+                    use_context=not args.no_context, clean=not args.verbatim,
+                    chunk_sec=args.chunk, overlap_sec=args.overlap,
+                )
+            break
+        except Exception as exc:
+            if args.device != "auto" or device == "cpu" or isinstance(exc, ValueError):
+                parser.error(str(exc))
+            print(f"GPU 转录失败，切换 CPU：{exc}")
+            device = "cpu"
 
-    temp_audio_path = None
-    cleanup_temp = False
-    if is_video:
-        print(f"正在从视频中提取音频: {input_path}")
-        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_audio:
-            temp_audio_path = temp_audio.name
-
-        if not extract_audio_from_video(str(input_path), temp_audio_path):
-            sys.exit(1)
-
-        audio_path = temp_audio_path
-        cleanup_temp = True
+    if not text:
+        parser.error("转录结果为空")
+    if args.output:
+        output_path = Path(args.output)
     else:
-        audio_path = str(input_path)
-        cleanup_temp = False
+        output_path = input_path.with_name(f"{input_path.stem}_out.txt")
 
-    try:
-        print(f"正在转录音频: {audio_path}")
-        text = transcribe_audio(
-            audio_path, m, processor,
-            language=args.language,
-            clean=not args.verbatim,
-            chunk_sec=args.chunk,
-            overlap_sec=args.overlap,
-        )
-
-        if args.output:
-            output_path = Path(args.output)
-        else:
-            output_path = input_path.with_name(f"{input_path.stem}_out.txt")
-
-        output_path.write_text(text, encoding="utf-8")
-        print(f"\n转录完成！结果已保存到: {output_path}")
-        print(f"\n转录内容:\n{text}")
-
-    finally:
-        if cleanup_temp and temp_audio_path and os.path.exists(temp_audio_path):
-            os.unlink(temp_audio_path)
-
+    output_path.write_text(text, encoding="utf-8")
+    print(f"\n转录完成！结果已保存到: {output_path}")
+    print(f"\n转录内容:\n{text}")
 
 if __name__ == "__main__":
     main()

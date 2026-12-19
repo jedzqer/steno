@@ -24,7 +24,6 @@ import time
 import traceback
 import uuid
 import webbrowser
-from functools import lru_cache
 from pathlib import Path
 from typing import TypedDict
 
@@ -37,7 +36,7 @@ STATIC_DIR = BASE_DIR / "static"
 DOWNLOAD_DIR = BASE_DIR / "videos"
 
 # ---------------------------------------------------------------------------
-# 引入核心脚本。torch/transformers 缺失时界面仍可启动，仅转录功能给出明确报错。
+# 引入核心脚本。推理引擎 缺失时界面仍可启动，仅转录功能给出明确报错。
 # ---------------------------------------------------------------------------
 TV = None
 TV_ERROR = None
@@ -62,7 +61,7 @@ class _Cancelled(Exception):
 class _Attempt(TypedDict):
     """一次转录尝试的参数（降级链的节点）。"""
     device: str
-    clean: bool
+    use_context: bool
     chunk: int
     overlap: int
     why: str
@@ -143,7 +142,7 @@ class Job:
 
 JOBS: dict[str, Job] = {}
 JOB_QUEUE: "queue.Queue[str]" = queue.Queue()
-_MODELS: dict[str, tuple] = {}      # 解析后的设备名 -> (model, processor)
+_MODELS: dict[str, object] = {}
 _MODEL_LOCK = threading.Lock()
 
 
@@ -167,14 +166,12 @@ _MODEL_LOADING = False      # 后台预加载进行中（供 /api/info 展示）
 
 
 def _preload_model_async(device: str = "auto"):
-    """后台线程预加载模型：把 torch 导入 + Nano 权重加载的一次性成本
-    挪到启动之后的后台，不阻塞 WebUI 打开；第一个任务进来时通常已就绪。"""
     global _MODEL_LOADING
     if TV is None:
         return
     _MODEL_LOADING = True
     try:
-        print("[preload] 正在后台加载模型（torch 导入 + Nano 权重）...")
+        print("[preload] 正在后台加载模型...")
         _ensure_model(device)
         print("[preload] 模型预加载完成")
     except Exception as e:
@@ -183,26 +180,15 @@ def _preload_model_async(device: str = "auto"):
         _MODEL_LOADING = False
 
 
-@lru_cache(maxsize=1)
-def _cuda_available() -> bool:
-    """CUDA 是否可用（结果缓存，torch 的 import 约 10s，不该每次 /api/info 都付这个代价）。"""
+def _backend_error():
+    if TV_ERROR:
+        return TV_ERROR
     try:
-        import torch
-        return bool(torch.cuda.is_available())
-    except Exception:
-        return False
-
-
-_CUDA_RESULT: list[bool | None] = [None]     # None = 尚未探测完成
-
-
-def _warm_cuda_async():
-    """后台探测 CUDA 可用性：import torch 较慢，不能在 HTTP 请求里同步等。"""
-    _CUDA_RESULT[0] = _cuda_available()
-
-
-def _cuda_state() -> bool | None:
-    return _CUDA_RESULT[0]
+        TV.model_path()
+        TV.resolve_device()
+    except Exception as exc:
+        return str(exc)
+    return None
 
 
 DOWNLOAD_ATTEMPTS = 3        # 下载总尝试次数（首次 + 2 次整体重试）
@@ -269,48 +255,38 @@ def _download(job: Job) -> Path:
 
 
 def _is_oom(exc: BaseException) -> bool:
-    """判断异常是否为显存不足（CUDA OOM）——这类错误可以回落 CPU 重试。"""
+    """判断异常是否为显存不足——这类错误可以回落 CPU 重试。"""
     msg = f"{type(exc).__name__}: {exc}".lower()
-    return ("out of memory" in msg or "cuda error" in msg or
+    return ("outofmemory" in msg or "out_of_device_memory" in msg or "out of memory" in msg or "cuda error" in msg or
             "cuda oom" in msg or "cudnn_status_alloc_failed" in msg or
             "cublas_status_alloc_failed" in msg)
-
-
-def _free_cuda_cache():
-    """OOM 后主动释放显存，避免重试时因碎片化再次失败。"""
-    try:
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception as e:       # 清理失败不应影响主流程
-        print(f"[cuda] 释放显存失败（已忽略）: {e}")
 
 
 def _next_attempt(prev: _Attempt, exc: BaseException | None, empty: bool) -> _Attempt | None:
     """根据上一次失败的原因，给出下一次尝试的参数（降级链）。
 
-    降级顺序：OOM → 回落 CPU；其它异常 → 同参数重试一次；仍失败 → 切换到原话模式；
+    降级顺序：OOM → 回落 CPU；其它异常 → 同参数重试一次；仍失败 → 关闭前文提示；
     再失败 → 分块减半；再失败 → CPU + 小分块。空结果（无异常）时直接从
-    “切换到原话模式”开始（重试相同参数没意义）。
+    “关闭前文提示”开始（重试相同参数没意义）。
     """
     retried = prev.get("retried", False)
     oom = exc is not None and _is_oom(exc)
     if oom and prev["device"] != "cpu":
-        return _Attempt(device="cpu", clean=prev["clean"], chunk=prev["chunk"],
+        return _Attempt(device="cpu", use_context=prev["use_context"], chunk=prev["chunk"],
                         overlap=prev["overlap"], retried=retried,
                         why="显存不足，回落 CPU 重试")
     if not empty and not retried:
-        return _Attempt(device=prev["device"], clean=prev["clean"], chunk=prev["chunk"],
+        return _Attempt(device=prev["device"], use_context=prev["use_context"], chunk=prev["chunk"],
                         overlap=prev["overlap"], retried=True, why="同一参数重试一次")
-    if prev["clean"]:
-        return _Attempt(device=prev["device"], clean=False, chunk=prev["chunk"],
-                        overlap=prev["overlap"], retried=retried, why="切换到原话模式后重试")
+    if prev["use_context"]:
+        return _Attempt(device=prev["device"], use_context=False, chunk=prev["chunk"],
+                        overlap=prev["overlap"], retried=retried, why="关闭前文提示后重试")
     if prev["chunk"] > 30:
-        return _Attempt(device=prev["device"], clean=prev["clean"],
+        return _Attempt(device=prev["device"], use_context=prev["use_context"],
                         chunk=max(30, prev["chunk"] // 2), overlap=prev["overlap"],
                         retried=retried, why="分块减半后重试")
     if prev["device"] != "cpu":
-        return _Attempt(device="cpu", clean=prev["clean"], chunk=prev["chunk"],
+        return _Attempt(device="cpu", use_context=prev["use_context"], chunk=prev["chunk"],
                         overlap=prev["overlap"], retried=retried, why="回落 CPU 重试")
     return None
 
@@ -334,7 +310,7 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
     o = job.options
     attempt: _Attempt | None = _Attempt(
         device=str(o.get("device", "auto")),
-        clean=bool(o.get("clean", True)),
+        use_context=bool(o.get("use_context", True)),
         chunk=_as_int(o.get("chunk", 0), 0),
         overlap=_as_int(o.get("overlap", 1), 1),
         why="首次尝试",
@@ -352,7 +328,7 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
         empty = False
         try:
             resolved = tv.resolve_device(attempt["device"])
-            model, processor = _ensure_model(resolved)
+            model = _ensure_model(resolved)
             _check_cancel(job)
 
             def on_progress(i, total, name, _job=job, _why=attempt["why"], _n=n):
@@ -362,9 +338,10 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
                                 + (f"（{_why}）" if _n > 1 else ""))
 
             text = tv.transcribe_audio(
-                audio_path, model, processor,
+                audio_path, model,
+                prompt=o.get("prompt", ""), vocabulary=o.get("vocabulary", ""),
                 language=str(o.get("language", "zh")),
-                clean=attempt["clean"],
+                use_context=attempt["use_context"],
                 chunk_sec=attempt["chunk"],
                 overlap_sec=attempt["overlap"],
                 progress_cb=on_progress,
@@ -383,8 +360,6 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
             last_err = e
             empty = False
             print(f"[transcribe] 第 {n} 次尝试失败: {type(e).__name__}: {e}")
-            if _is_oom(e):
-                _free_cuda_cache()
         attempt = _next_attempt(attempt, last_err, empty)
     raise RuntimeError(f"转录失败（已尝试 {n} 次）：{type(last_err).__name__}: {last_err}")
 
@@ -392,6 +367,10 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
 def _run_job(job: Job):
     if TV is None:
         raise RuntimeError(f"后端依赖不可用，无法转录：{TV_ERROR}")
+
+    error = _backend_error()
+    if error:
+        raise RuntimeError(error)
 
     job.status = "running"
     job.started = time.time()
@@ -416,7 +395,13 @@ def _run_job(job: Job):
 
     _check_cancel(job)
     job.stage, job.message, job.progress = "load", "加载模型…", None
-    _ensure_model(job.options.get("device", "auto"))   # 预热：让“加载模型”阶段可见
+    try:
+        _ensure_model(job.options.get("device", "auto"))
+    except Exception:
+        if job.options.get("device") == "cpu":
+            raise
+        _ensure_model("cpu")
+        job.options["device"] = "cpu"
     _check_cancel(job)
 
     temp_audio = None
@@ -550,11 +535,17 @@ def index():
 @app.get("/api/info")
 def info():
     yt_dlp_ok = importlib.util.find_spec("yt_dlp") is not None
+    error = _backend_error()
+    try:
+        backend = TV.resolve_device() if TV else None
+    except Exception:
+        backend = None
     return {
-        "backend_ok": TV is not None,
-        "backend_error": TV_ERROR,
-        "cuda": _cuda_state(),
-        "cuda_checked": _cuda_state() is not None,
+        "backend_ok": error is None,
+        "backend_error": error,
+        "backend": backend,
+        "cuda": backend == "cuda",
+        "cuda_checked": backend is not None,
         "model_loaded": bool(_MODELS),
         "model_loading": _MODEL_LOADING,
         "model_devices": sorted(_MODELS),
@@ -569,7 +560,7 @@ DEFAULT_OPTIONS = {
     "cookies": "",
     "language": "zh",
     "device": "auto",
-    "clean": True,
+    "use_context": True,
     "chunk": 0,
     "overlap": 1,
 }
@@ -604,9 +595,11 @@ async def create_job(
     cookies: str = Form(""),
     language: str = Form("zh"),
     device: str = Form("auto"),
-    clean: bool = Form(True),
-    chunk: int = Form(0),
-    overlap: int = Form(1),
+    use_context: bool = Form(True),
+    prompt: str = Form("", max_length=500),
+    vocabulary: str = Form("", max_length=500),
+    chunk: int = Form(0, ge=0, le=600),
+    overlap: int = Form(1, ge=0, le=30),
 ):
     if mode not in ("file", "url"):
         raise HTTPException(400, "mode 必须是 file 或 url")
@@ -640,7 +633,9 @@ async def create_job(
         "cookies": cookies,
         "language": language,
         "device": device,
-        "clean": clean,
+        "use_context": use_context,
+        "prompt": prompt,
+        "vocabulary": vocabulary,
         "chunk": chunk,
         "overlap": overlap,
     })
@@ -836,11 +831,8 @@ def main():
     if not args.no_browser:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
 
-    # 后台预加载模型：不阻塞界面启动（torch 导入 ~10s + 权重加载）
-    if not args.no_preload:
+    if not args.no_preload and not _backend_error():
         threading.Thread(target=_preload_model_async, daemon=True).start()
-    # CUDA 探测同样放后台（需要 import torch）
-    threading.Thread(target=_warm_cuda_async, daemon=True).start()
 
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

@@ -1,6 +1,6 @@
 # steno · 视频/音频速记工具
 
-基于 [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) 模型的速记工具，支持视频提取音频并转录为文字。
+使用 Qwen3-ASR-1.7B GGUF 在本机转录视频和音频，支持跨段前文提示及专有名词。
 
 ![Steno 网页界面](docs/screenshot-webui.png)
 
@@ -9,23 +9,19 @@
 - Python 3.11+
 - FFmpeg（需添加到系统 PATH）
 - yt-dlp（URL 下载用，`pip install yt-dlp`）
-- 可选 NVIDIA GPU（推荐 4GB+ 显存），无 CUDA 时自动使用 CPU
+- Windows 默认安装 Vulkan 和 CPU 后端，自动模式优先使用独显
 
 ## 安装依赖
 
-Windows CMD 下首次安装如下。首次加载自动下载约 933 MB 模型到 Hugging Face 缓存。已有环境可直接运行 `.venv\Scripts\python.exe webui.py`。
+Windows 下使用全局 Python 环境安装依赖。
 
 ```bash
-python -m venv .venv
-.venv\Scripts\activate.bat
 python -m pip install -r requirements.txt
 ```
 
-已有全局 PyTorch 等依赖时，可在首次创建环境时用 `python -m venv --system-site-packages .venv` 复用它们，再按上面的步骤激活并安装清单。项目使用 Transformers 5.27.1 的分段接口，旧版 Transformers 用户建议将新版留在项目环境。
+从 [模型仓库](https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/tree/main) 下载 Qwen3-ASR-1.7B-Q6_K.gguf，放入项目根目录下的 models/。也可以单独放一个该仓库的其他量化版本。网页会自动检查文件，首次放入后提交任务即可。更换已加载的权重后请重启服务。
 
-使用 NVIDIA GPU 时，可先按 [PyTorch 安装指引](https://pytorch.org/get-started/locally/) 安装匹配驱动的 CUDA 版 torch，再安装清单。运行 `python -c "import torch; print(torch.cuda.is_available())"` 应显示 `True`。本机验证环境为 Python 3.13.2、torch 2.12.1+cu130。
-
-从旧版迁移时，无需安装 FunASR、ModelScope 或单独下载 SenseVoice 源码。运行冒烟测试前用 `python -m pip install -r requirements-dev.txt` 安装包含 httpx 的测试依赖。
+运行冒烟测试前用 `python -m pip install -r requirements-dev.txt` 安装包含 httpx 的测试依赖。
 
 ## 使用方法
 
@@ -44,7 +40,7 @@ python webui.py --no-preload   # 不在后台预加载模型（默认后台预�
 
 ### 容错与重试
 
-- **转录失败自动降级**：自动分段遇到 CUDA 显存不足会缩小批量，从失败位置继续。单段仍放不下或手动分块显存不足时，WebUI 会回落 CPU；其他失败会依次尝试「同参数重试 → 切换到原话模式 → 手动分块减半 → 回落 CPU」，每次降级都在界面上说明原因
+- **转录失败自动降级**：显存不足时回落 CPU，其他错误会尝试重试、关闭前文提示、缩短手动分块或切换 CPU。
 - **重试按钮**：失败/取消的任务显示「重试」，已完成的任务显示「重新转录」
 - **不重复下载**：重新转录直接复用 `videos/` 里已下载/已上传的媒体文件，跳过下载阶段；同一 URL 重复提交时，若文件已存在也直接跳过下载
 - 历史记录卡片上的「重新转录」同样复用已有媒体
@@ -89,8 +85,7 @@ python transcribe_video.py "audio.wav" -o "result.txt"
 
 ## 技术说明
 
-- **启动速度：** torch / transformers / soundfile 等重型依赖均为惰性导入（用到的函数内部再 import），`python transcribe_video.py --help` 与 WebUI 启动均在 1 秒内完成；模型与 torch 的加载放到后台线程，不阻塞界面
 - **URL 下载：** 基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 的 Python API，默认选最优画质并与音轨合并为 mp4；`--audio-only` 仅拉取音轨
-- 默认使用 Nano 自动分段，在每段第 30 至 35 秒间寻找低音量切点，模型加载后，CUDA 可用显存（含可复用缓存）达到 1900 MiB 时每批最多 8 段，否则每批最多 4 段。仅手动指定 `--chunk` 秒数时使用 `--overlap`。
-- 默认中文整理模式。网页取消勾选「整理模式（减少口头语和重复）」或命令行添加 `--verbatim` 可保留原话。
+- 默认在第 50 至 60 秒间寻找低音量切点，相邻片段重叠 1 秒。可用 --chunk 指定分块秒数、--overlap 调整重叠时间。
+- 默认传入上一段末尾最多 300 个字符。网页可取消勾选「关联上一段文本」，命令行对应 --no-context。高级参数里的主题背景和专有名词分别对应 --prompt 和 --vocabulary，例如 python transcribe_video.py meeting.wav --prompt "研发周会" --vocabulary "张三，GGUF"。
 - **冒烟测试：** `python smoke_test.py` 验证降级链、重试接口、媒体复用与任务数上限（不需要 pytest）

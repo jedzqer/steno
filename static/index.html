@@ -70,7 +70,7 @@
     <section class="view" id="viewNew">
       <header class="hero">
         <h2>把<em>视频与音频</em>，变成文字。</h2>
-        <p>上传本地文件或粘贴视频链接，Cohere Transcribe 2 Nano 在本机完成转录——数据不出你的电脑。</p>
+        <p>上传本地文件或粘贴视频链接，使用 Qwen3-ASR 在本机转录。</p>
       </header>
 
       <div class="card input-card">
@@ -143,19 +143,21 @@
             <label for="device">推理设备</label>
             <select id="device">
               <option value="auto" selected>自动</option>
-              <option value="cuda:0">GPU (CUDA)</option>
+              <option value="gpu">GPU</option>
               <option value="cpu">CPU</option>
             </select>
           </div>
           <label class="check itn">
-            <input type="checkbox" id="cleanMode" checked><span class="box"></span>
-            整理模式（减少口头语和重复）
+            <input type="checkbox" id="useContext" checked><span class="box"></span>
+            关联上一段文本
           </label>
           <details class="adv">
             <summary>高级参数</summary>
             <div class="adv-grid">
+              <div class="opt"><label for="prompt">主题背景</label><input type="text" id="prompt" maxlength="500" placeholder="例如，人工智能技术讲座"></div>
+              <div class="opt"><label for="vocabulary">专有名词（逗号分隔）</label><input type="text" id="vocabulary" maxlength="500" placeholder="Qwen，GGUF，CUDA"></div>
               <div class="opt"><label for="chunk">分块秒数（0 自动）</label><input type="number" id="chunk" value="0" min="0" max="600" step="10"></div>
-              <div class="opt"><label for="overlap">手动分块重叠（秒）</label><input type="number" id="overlap" value="1" min="0" max="30" step="1"></div>
+              <div class="opt"><label for="overlap">分块重叠（秒）</label><input type="number" id="overlap" value="1" min="0" max="30" step="1"></div>
             </div>
           </details>
         </div>
@@ -238,6 +240,6 @@
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=qwen-asr-1"></script>
 </body>
 </html>
