@@ -1,6 +1,6 @@
 # steno · 视频/音频速记工具
 
-使用 Qwen3-ASR-1.7B GGUF 在本机转录视频和音频，支持跨段前文提示及专有名词。
+使用 Qwen3-ASR-1.7B GGUF 在本机转录视频和音频，支持模型语言自动检测、30 种语言选择及低能量边界分块。上下文提示与专有名词仅在当前 GGUF 后端声明支持时生效。
 
 ![Steno 网页界面](docs/screenshot-webui.png)
 
@@ -87,5 +87,6 @@ python transcribe_video.py "audio.wav" -o "result.txt"
 
 - **URL 下载：** 基于 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 的 Python API，默认选最优画质并与音轨合并为 mp4；`--audio-only` 仅拉取音轨
 - 默认在第 50 至 60 秒间寻找低音量切点，相邻片段重叠 1 秒。可用 --chunk 指定分块秒数、--overlap 调整重叠时间。
-- 默认传入上一段末尾最多 300 个字符。网页可取消勾选「关联上一段文本」，命令行对应 --no-context。高级参数里的主题背景和专有名词分别对应 --prompt 和 --vocabulary，例如 python transcribe_video.py meeting.wav --prompt "研发周会" --vocabulary "张三，GGUF"。
+- 语言默认使用自动检测，也可在网页或 CLI 选择 Qwen3-ASR 支持的语言。网页在转录进度中展示模型返回的识别语言。
+- 默认传入上一段末尾最多 300 个字符。网页可取消勾选「关联上一段文本」，命令行对应 --no-context。主题背景、前文和专有名词分别对应 --prompt 与 --vocabulary，仅在模型能力声明支持时传入，例如 python transcribe_video.py meeting.wav --prompt "研发周会" --vocabulary "张三，GGUF"。
 - **冒烟测试：** `python smoke_test.py` 验证降级链、重试接口、媒体复用与任务数上限（不需要 pytest）

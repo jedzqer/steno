@@ -162,9 +162,11 @@ import transcribe_video as tv
 from unittest.mock import MagicMock
 
 model = MagicMock()
-model.supports.return_value = False
+model.supports.side_effect = lambda feature: feature in {"context_prompt", "vocabulary"}
+model.capabilities.languages = tuple(tv.QWEN_LANGUAGES.values())
 session = model.session.return_value.__enter__.return_value
-session.run.side_effect = [Mock(text="今天讨论语音识别"), Mock(text="语音识别的准确率。")]
+session.run.side_effect = [Mock(text="今天讨论语音识别", language="Chinese"),
+                          Mock(text="语音识别的准确率。", language="Chinese")]
 audio = np.ones(5 * tv.SAMPLE_RATE, dtype=np.float32)
 with patch.object(tv, "decode_audio_with_ffmpeg", return_value=(audio, tv.SAMPLE_RATE)):
     result = tv.transcribe_audio("test.wav", model, chunk_sec=3, prompt="会议", vocabulary="张三，ASR")
@@ -174,6 +176,13 @@ assert first.kwargs["prompt"] == "会议"
 assert second.kwargs["prompt"] == "会议\n今天讨论语音识别"
 assert second.kwargs["vocabulary"] == ["张三", "ASR"]
 assert second.kwargs["language"] == "zh"
+assert len(tv.LANGUAGES) == 31 and "yue" in tv.LANGUAGES
+seen_languages = []
+session.run.side_effect = [Mock(text="hello", language="English")]
+with patch.object(tv, "decode_audio_with_ffmpeg", return_value=(audio[:2 * tv.SAMPLE_RATE], tv.SAMPLE_RATE)):
+    tv.transcribe_audio("test.wav", model, language="auto", chunk_sec=0,
+                        progress_cb=lambda i, total, name, lang=None: seen_languages.append(lang))
+assert seen_languages == ["English"], seen_languages
 
 # ---------- 7) 清理本脚本产生的临时文件 ----------
 _cleanup()

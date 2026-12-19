@@ -10,7 +10,22 @@ from pathlib import Path
 
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 DEFAULT_MODEL = "Qwen3-ASR-1.7B-Q6_K.gguf"
-LANGUAGES = ("auto", "zh", "en", "ja", "ko", "ar", "de", "el", "es", "fr", "it", "nl", "pl", "pt", "vi")
+LANGUAGES = ("auto", "zh", "yue", "en", "ar", "de", "fr", "es", "pt",
+             "id", "it", "ko", "ru", "th", "vi", "ja", "tr", "hi",
+             "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa",
+             "el", "ro", "hu", "mk")
+QWEN_LANGUAGES = {
+    "zh": "Chinese", "yue": "Cantonese", "en": "English",
+    "ar": "Arabic", "de": "German", "fr": "French",
+    "es": "Spanish", "pt": "Portuguese", "id": "Indonesian",
+    "it": "Italian", "ko": "Korean", "ru": "Russian",
+    "th": "Thai", "vi": "Vietnamese", "ja": "Japanese",
+    "tr": "Turkish", "hi": "Hindi", "ms": "Malay",
+    "nl": "Dutch", "sv": "Swedish", "da": "Danish",
+    "fi": "Finnish", "pl": "Polish", "cs": "Czech",
+    "fil": "Filipino", "fa": "Persian", "el": "Greek",
+    "ro": "Romanian", "hu": "Hungarian", "mk": "Macedonian",
+}
 
 
 class TranscriptionCancelled(Exception):
@@ -189,10 +204,15 @@ def _segments(audio, chunk_sec, overlap_sec):
     while start < len(audio):
         end = min(start + size, len(audio))
         if not chunk_sec and end < len(audio):
+            # Qwen3-ASR handles long inputs internally. Keep external chunks bounded,
+            # while moving each boundary to a nearby low-energy 200 ms window.
             window = SAMPLE_RATE // 5
-            tail = audio[end - 10 * SAMPLE_RATE:end].reshape(-1, window)
-            quiet = int(np.argmin(np.mean(tail ** 2, axis=1)))
-            end += (quiet - len(tail)) * window + window // 2
+            search_start = max(start + size // 2, end - 10 * SAMPLE_RATE)
+            tail = audio[search_start:end]
+            tail = tail[:len(tail) // window * window].reshape(-1, window)
+            if len(tail):
+                quiet = int(np.argmin(np.mean(tail ** 2, axis=1)))
+                end = search_start + quiet * window + window // 2
         yield start, end
         if end == len(audio):
             break
@@ -209,6 +229,12 @@ def transcribe_audio(audio_path, model, language="zh", clean=True,
     segments = list(_segments(audio, chunk_sec, overlap_sec))
     words = [w.strip() for w in re.split(r"[,，、\n]", vocabulary) if w.strip()]
     options = dict(language=None if language == "auto" else language, vocabulary=words or None)
+    capabilities = model.capabilities
+    model_languages = {name.casefold() for name in capabilities.languages}
+    requested_language = QWEN_LANGUAGES.get(language)
+    if requested_language and model_languages and requested_language.casefold() not in model_languages:
+        raise ValueError(f"当前模型不支持语言 {requested_language}")
+    options["vocabulary"] = (words or None) if model.supports("vocabulary") else None
     if model.supports("transcript_style"):
         options["transcript_style"] = "clean" if clean else "verbatim"
     merged = history = ""
@@ -233,14 +259,20 @@ def transcribe_audio(audio_path, model, language="zh", clean=True,
                     history = ""
                 context = "\n".join(filter(None, (prompt.strip(), history)))
                 text = ""
+                detected_language = None
                 if np.max(np.abs(clip)) >= 0.0001:
-                    text = session.run(clip, prompt=context or None, **options).text.strip()
+                    prompt_text = context.strip() or None
+                    if prompt_text and not model.supports("context_prompt"):
+                        prompt_text = None
+                    result = session.run(clip, prompt=prompt_text, **options)
+                    text = result.text.strip()
+                    detected_language = result.language if language == "auto" else None
                 if use_context:
                     history = text[-300:]
                 if text:
                     merged = _merge_overlapped(merged, text, overlap_sec * 20)
                 if progress_cb:
-                    progress_cb(i, len(segments), Path(audio_path).name)
+                    progress_cb(i, len(segments), Path(audio_path).name, detected_language)
         except engine.Aborted as exc:
             raise TranscriptionCancelled() from exc
         finally:

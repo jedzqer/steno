@@ -331,10 +331,12 @@ def _transcribe_with_fallbacks(job: Job, audio_path: str) -> str:
             model = _ensure_model(resolved)
             _check_cancel(job)
 
-            def on_progress(i, total, name, _job=job, _why=attempt["why"], _n=n):
+            def on_progress(i, total, name, detected_language=None,
+                            _job=job, _why=attempt["why"], _n=n):
                 _check_cancel(_job)
                 _job.progress = i / total if total else None
-                _job.message = (f"转录中 · 第 {i}/{total} 段"
+                language_hint = f" · {detected_language}" if detected_language else ""
+                _job.message = (f"转录中 · 第 {i}/{total} 段{language_hint}"
                                 + (f"（{_why}）" if _n > 1 else ""))
 
             text = tv.transcribe_audio(
