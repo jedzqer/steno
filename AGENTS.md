@@ -1,4 +1,4 @@
-# AGENT.md — AI Agent 项目速览
+# AGENTS.md — AI Agent 项目速览
 
 > 本文件面向 AI agent / 新接手的开发者，用于快速了解项目定位、结构和约定。
 
@@ -24,7 +24,7 @@ steno/
 │   └── app.js
 ├── smoke_test.py            # 冒烟测试：降级链 / 重试接口 / 媒体复用 / 任务上限（python smoke_test.py）
 ├── README.md                # 面向使用者的说明
-├── AGENT.md                 # 本文件
+├── AGENTS.md                # 本文件
 ├── .gitignore
 └── videos/                  # 媒体文件目录（已 gitignore）：示例视频、URL 下载目标、*_out.txt 输出
 ```
